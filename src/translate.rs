@@ -792,11 +792,51 @@ function biPlacement(el,source,styles){
       anchor=a;after=true;
     }
   }
-  if(after){
-    const parent=anchor.parentElement;
-    if(!parent||!BI_FLOW.has(styles(parent).display)||['TD','TH','TR','CAPTION','LI','DT','DD'].includes(anchor.tagName))return null;
-  }
+  if(after&&!biSafeSibling(anchor,styles))return null;
   return {anchor,after};
+}
+function biSafeSibling(anchor,styles){
+  const parent=anchor.parentElement;
+  return !!parent&&BI_FLOW.has(styles(parent).display)&&
+    !['TD','TH','TR','CAPTION','LI','DT','DD','BODY','HTML'].includes(anchor.tagName);
+}
+// DOM order alone is insufficient: floating/positioned text, negative margins,
+// clamped search snippets and host CSS can put an appended card ABOVE its source.
+// Compare actual original text line rects, not the parent (which includes the card).
+function biCardFollows(nodes,card){
+  if(!card.isConnected)return false;
+  const cr=card.getBoundingClientRect();
+  if(!cr.width||!cr.height)return false;
+  let last=-Infinity;
+  try{
+    const range=document.createRange();
+    if(typeof range.getClientRects!=='function')return true; // DOM-only test environment
+    for(const n of nodes){
+      if(!n.isConnected||!n.nodeValue?.trim())continue;
+      range.selectNodeContents(n);
+      for(const r of range.getClientRects())if(r.width>0&&r.height>0)last=Math.max(last,r.bottom);
+    }
+    range.detach?.();
+  }catch(e){return false;}
+  return last!==-Infinity&&cr.top>=last-2; // tolerate fractional font/DPI rounding
+}
+function biInsertCard(placement,item,card){
+  const put=(anchor,after)=>after?anchor.after(card):anchor.appendChild(card);
+  put(placement.anchor,placement.after);
+  if(biCardFollows(item.nodes,card))return true;
+  card.remove();
+  // A safe normal-flow sibling preserves the logical block and avoids its
+  // internal reorder/float/negative-margin rules. Never insert into a flex/grid
+  // parent as an extra item, nor move another block's content.
+  const styles=e=>getComputedStyle(e);
+  if(!placement.after&&biSafeSibling(placement.anchor,styles)){
+    put(placement.anchor,true);
+    if(biCardFollows(item.nodes,card))return true;
+    card.remove();
+  }
+  // If no layout-safe slot exists, leave the original intact rather than
+  // displaying a misleading translation above or over unrelated text.
+  return false;
 }
 function bilingualBlock(n){
   const p=n.parentElement;
@@ -851,7 +891,7 @@ function removeBilingual(el){
 }
 function renderBilingual(item,tl,gen){
   if(!ST.on||!ST.bilingual||gen!==ST.gen||!item.el.isConnected)return;
-  if(!item.nodes.every(n=>n.isConnected)||groupText(item.nodes)!==item.source){ST.bilingualRescan=true;return;}
+  if(!item.nodes.every(n=>n.isConnected&&item.el.contains(n))||groupText(item.nodes)!==item.source){ST.bilingualRescan=true;return;}
   const tr=item.parts.map(p=>ST.bilingualCache.get(tl+'\0'+p));
   if(tr.some(t=>typeof t!=='string'))return;
   const translated=tr.join('').trim();
@@ -865,9 +905,9 @@ function renderBilingual(item,tl,gen){
   card.lang=tl;card.dir='auto';card.textContent=translated;
   // Reset host span rules, transforms, clipping and inherited ellipsis; retain
   // the site's font and text color. Inline important only affects our own node.
-  const styles={'all':'initial','display':'block','position':'static','box-sizing':'border-box','width':'auto','min-width':'0','max-width':'100%','height':'auto','max-height':'none','margin':'0.30em 0 0.25em','padding':'0 0 0 0.60em','border-inline-start':'2px solid currentColor','font-family':'inherit','font-size':'0.94em','line-height':'1.6','font-weight':'normal','color':'inherit','opacity':'0.90','white-space':'normal','overflow':'visible','overflow-wrap':'anywhere','word-break':'normal','text-align':'start','text-decoration':'none','text-overflow':'clip','-webkit-line-clamp':'unset','float':'none','transform':'none'};
+  const styles={'all':'initial','display':'block','position':'static','box-sizing':'border-box','width':'auto','min-width':'0','max-width':'100%','height':'auto','max-height':'none','margin':'0.30em 0 0.25em','padding':'0 0 0 0.60em','border-inline-start':'2px solid currentColor','font-family':'inherit','font-size':'0.94em','line-height':'1.6','font-weight':'normal','color':'inherit','opacity':'0.90','white-space':'normal','overflow':'visible','overflow-wrap':'anywhere','word-break':'normal','text-align':'start','text-decoration':'none','text-overflow':'clip','-webkit-line-clamp':'unset','float':'none','clear':'both','transform':'none','writing-mode':'horizontal-tb'};
   for(const [k,v] of Object.entries(styles))card.style.setProperty(k,v,'important');
-  if(placement.after)placement.anchor.after(card);else placement.anchor.appendChild(card);
+  if(!biInsertCard(placement,item,card))return;
   ST.bilingualCards.set(item.el,{card,source:item.source,tl});
 }
 async function runBilingual(gen,tl){
@@ -889,7 +929,7 @@ async function runBilingual(gen,tl){
         const source=groupText(nodes);
         if(!source||!/\p{L}/u.test(source))continue;
         const old=ST.bilingualCards.get(el);
-        if(old&&old.source===source&&old.tl===tl&&old.card.isConnected)continue;
+        if(old&&old.source===source&&old.tl===tl&&old.card.isConnected&&biCardFollows(nodes,old.card))continue;
         if(old)removeBilingual(el);
         if(!biPlacement(el,source,styles))continue;
         const rect=el.getBoundingClientRect(),item={el,nodes,source,parts:splitBilingual(source)};
@@ -943,14 +983,14 @@ function startBilingualObserver(){
     if(!ST.on||!ST.bilingual)return;
     const relevant=muts.some(m=>{
       if(generated(m.target))return false;
-      if(m.type==='characterData')return true;
+      if(m.type==='characterData'||m.type==='attributes')return true;
       return [...m.addedNodes,...m.removedNodes].some(n=>!generated(n));
     });
     if(!relevant)return;
     clearTimeout(ST.obsTimer);
     ST.obsTimer=setTimeout(()=>{if(ST.on&&ST.bilingual)runBilingual(ST.gen,ST.tl);},500);
   });
-  ST.obs.observe(document.body,{childList:true,subtree:true,characterData:true});
+  ST.obs.observe(document.body,{childList:true,subtree:true,characterData:true,attributes:true,attributeFilter:['class','style','hidden','aria-hidden']});
 }
 function translatePage(tl,bilingual,session,batchSize){
   if(ST.on||ST.busy)restorePage();

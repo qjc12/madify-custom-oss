@@ -27,6 +27,7 @@ w.chrome={webview:{addEventListener(type,fn){handler=fn},postMessage(m){
 w.eval(bridge);
 const cmd=(cmd,params={})=>handler({data:{__madify_tr:true,cmd,...params}});
 const wait=ms=>new Promise(r=>setTimeout(r,ms));
+const until=async (predicate,ms=4000)=>{const end=Date.now()+ms;while(Date.now()<end){if(predicate())return;await wait(50);}assert(predicate(),'timed out waiting for dynamic translation');};
 const cards=()=>[...d.querySelectorAll('[data-madify-bilingual]')];
 (async()=>{
  const link=d.querySelector('#p a');
@@ -39,9 +40,9 @@ const cards=()=>[...d.querySelectorAll('[data-madify-bilingual]')];
  assert(!requests.some(r=>r.texts.some(t=>/private text|ignore code|navigation links|button label/.test(t))));
  assert.equal(states.at(-1).bilingual,true);
  const n=d.createElement('p');n.id='dynamic';n.textContent='New paragraph';d.querySelector('main').appendChild(n);
- await wait(700);assert.equal(n.querySelector('[data-madify-bilingual]').textContent,'译文[New paragraph]');
+ await until(()=>n.querySelector('[data-madify-bilingual]')?.textContent==='译文[New paragraph]');
  d.querySelector('#p2').firstChild.nodeValue='Changed paragraph';
- await wait(700);assert.equal(d.querySelector('#p2 [data-madify-bilingual]').textContent,'译文[Changed paragraph]');
+ await until(()=>d.querySelector('#p2 [data-madify-bilingual]')?.textContent==='译文[Changed paragraph]');
  assert.equal(d.querySelectorAll('#p [data-madify-bilingual]').length,1);
  cmd('restore');await wait(20);assert.equal(cards().length,0);assert.equal(link.textContent,'alloys');assert.equal(d.querySelector('#p2').textContent,'Changed paragraph');
  cmd('translate',{tl:'en',bilingual:false});await wait(80);assert.equal(cards().length,0);assert.notEqual(link.textContent,'alloys');

@@ -42,3 +42,6 @@ Google 默认，无需 Key；AI 可选择智谱、腾讯混元、自定义 HTTPS
 - 用户报告原生 PDF 第 27 行选区被 UIA 偏移到 28 行。改为真实原生 WebView2 ContextMenuTarget.SelectionText，UIA 仅用于判断选区变化，不把 UIA 字符串交给翻译。仅前台 PDF 分栏开启时监听鼠标选区、快速拖选等信号；限定原生 WebView 子 HWND 发起键盘菜单事件，必要时使用原生鼠标菜单事件；程序匹配当前 PDF tab、探测序号、时间与 DPI，不展示自动探测菜单、不执行命令、不访问系统剪贴板。关闭栏/切页停止监听，无跨应用钩子。
 - 打开分栏留空，已有选区的 PDF 右键入口直接触发翻译。长选区上限 16000 UTF-16 单元；按完整句优先分批，边译边显示，标题栏显示段数；换选区取消未发送分段并拒绝旧结果，保留已完成译文和错误提示。六引擎及本地默认保留。
 - 测试：实际 36 行合成 PDF 中第 27 行准确输出，连续14句选区到末尾、滚动后第30行及第27行、反向拖选、翻译期间重新选择、关闭恢复全宽通过。85 Rust 单测及 DOM、菜单回归；仅使用合成测试文档。PDF 扫描无文本层仍需 OCR。
+
+## r8 Web bilingual rendering
+Original text and translated text are checked against actual browser line geometry. A safe normal-flow sibling is used where needed; if no safe location exists, the corresponding translation is skipped instead of overlapping or appearing above the original. The r8 Chromium regression runs against synthetic HTML using a mocked translation response: `node tests/bilingual-layout.cjs`. No browsing profile, credentials or research data are included.
