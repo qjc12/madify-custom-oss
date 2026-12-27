@@ -688,7 +688,7 @@ impl App {
         let pdf_w=self.pdf_width(r.right,self.content.left);
         if web && pdf_w>0 {
             let p=Surface::new(dc,pdf_w,(r.bottom-top).max(1));let c=Canvas::new(&p);
-            let s=|v:i32|self.s(v);let k=self.col();let x=r.right-pdf_w;
+            let dpi=self.dpi;let s=|v:i32|v*dpi/96;let k=self.col();let x=r.right-pdf_w;
             c.fill(&rect(0,0,pdf_w,(r.bottom-top).max(1)),k.page);
             c.fill(&rect(0,0,s(7),(r.bottom-top).max(1)),lerp(k.bar,k.text,0.12));
             c.text("PDF 分栏翻译",&rect(s(16),s(8),pdf_w-s(104),s(28)),&self.fonts.title,k.text,LEFT);
