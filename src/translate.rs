@@ -38,6 +38,52 @@ const BATCH_MAX_BYTES: usize = 6_000;
 const JOBS: usize = 4;
 pub const QUICK_MAX_CHARS: usize = 4_000;
 
+/// Recognize native PDF viewer frames as well as local and remote .pdf paths.
+/// The latter covers local file URLs where JS cannot enter the built-in viewer.
+pub fn is_pdf_url(url: &str) -> bool {
+    let u=url.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
+    u.ends_with(".pdf") || u.ends_with("%2epdf") ||
+        u.starts_with("chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/")
+}
+/// Break long selections at spaces when possible; never silently truncate the user's selection.
+fn pdf_parts(text: &str, limit: usize) -> Vec<String> {
+    let mut out=Vec::new(); let mut part=String::new();
+    for word in text.split_inclusive(char::is_whitespace) {
+        if !part.is_empty() && part.len()+word.len()>limit {
+            out.push(std::mem::take(&mut part).trim().to_string());
+        }
+        for c in word.chars() {
+            if !part.is_empty() && part.len()+c.len_utf8()>limit {
+                out.push(std::mem::take(&mut part).trim().to_string());
+            }
+            part.push(c);
+        }
+    }
+    if !part.trim().is_empty() { out.push(part.trim().to_string()); }
+    out.retain(|s| !s.is_empty()); out
+}
+/// Native PDF selection route. Only a host context-menu action may invoke it.
+/// The selected provider is used for every part; never fall back to a different service.
+pub fn translate_pdf_selection(text: &str, cfg: Option<&crate::ai_translate::Config>) -> Result<String,String> {
+    if text.trim().is_empty() {return Err("请先选中 PDF 中可复制的文字".into());}
+    if text.chars().count()>QUICK_MAX_CHARS {return Err("选区过长，请分段选择（每次最多 4000 字符）".into());}
+    let parts=pdf_parts(text,1500);
+    let mut translated=Vec::new();
+    for part in parts {
+        let result=match cfg {
+            Some(c) if c.is_local() => {
+                let target=if crate::ai_translate::local_source_hint(text)=="zh-CN" {"en"}else{"zh-CN"};
+                crate::ai_translate::translate_local(c,&part,target)
+            }
+            Some(c) => crate::ai_translate::translate(c,&[part]).and_then(|(v,_)|v.into_iter().next().ok_or("翻译为空".into())),
+            None => translate_quick(&part,"zh-CN",true).map(|r|r.text),
+        }?;
+        translated.push(result);
+    }
+    Ok(translated.join("\n\n"))
+}
+
+
 fn find(want: &str) -> Option<&'static str> {
     TARGETS.iter().find(|(c, _)| c.eq_ignore_ascii_case(want)).map(|(c, _)| *c)
 }
@@ -959,6 +1005,24 @@ mod tests {
         assert_eq!(valid_target("ar"), "ar");
         assert_eq!(valid_target("unknown"), valid_target(""));
         assert_eq!(form_encode("a b&é"), "a%20b%26%C3%A9");
+    }
+
+    #[test]
+    fn native_pdf_detection_and_selection_bounds() {
+        for url in ["file:///C:/paper.PDF","https://example.org/doc.pdf?download=1#page=2","chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/edge_pdf/index.html"] {
+            assert!(is_pdf_url(url));
+        }
+        assert!(!is_pdf_url("https://example.com/html?paper.pdf"));
+        let source="One two three four five six";
+        let parts=pdf_parts(source,10);
+        assert!(parts.iter().all(|p|p.len()<=10));
+        assert_eq!(parts.join(" "),source);
+        let huge="再结晶".repeat(500);
+        let parts=pdf_parts(&huge,1500);
+        assert!(parts.iter().all(|p|p.len()<=1500));
+        assert_eq!(parts.concat(),huge);
+        assert!(translate_pdf_selection("",None).is_err());
+        assert!(translate_pdf_selection(&"x".repeat(QUICK_MAX_CHARS+1),None).is_err());
     }
 
     #[test]

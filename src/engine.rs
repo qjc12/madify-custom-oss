@@ -368,6 +368,7 @@ pub struct PageMenu {
     pub at: windows::Win32::Foundation::POINT,
     pub link: String,
     pub text: String,
+    pub pdf: bool,
 }
 
 unsafe fn page_items(all: &ICoreWebView2ContextMenuItemCollection) -> Res<Vec<PageItem>> {
@@ -777,12 +778,16 @@ impl View {
                         let (on, items) = (a.ContextMenuTarget()?, page_items(&a.MenuItems()?)?);
                         let text: String = if flag(|p| on.HasSelection(p)) { read(|p| on.SelectionText(p)).into() } else { String::new() };
                         let link: String = if flag(|p| on.HasLinkUri(p)) { read(|p| on.LinkUri(p)).into() } else { String::new() };
+                        let page: String=read(|p| on.PageUri(p)).into();
+                        let frame: String=read(|p| on.FrameUri(p)).into();
+                        let pdf=crate::translate::is_pdf_url(&page) || crate::translate::is_pdf_url(&frame)
+                            || items.iter().any(|i|i.name.to_ascii_lowercase().contains("rotateclockwise") || i.name.to_ascii_lowercase().contains("rotatecounterclockwise"));
                         let mut at = windows::Win32::Foundation::POINT::default();
                         a.Location(&mut at)?;
                         // Madify draws the menu itself; the engine waits for the answer.
                         let ask = std::rc::Rc::new(PageAsk { hold: a.GetDeferral()?, args: a.clone() });
                         a.SetHandled(true)?;
-                        post(Ev::PageMenu(id, PageMenu { ask, items, at, link, text: text.split_whitespace().collect::<Vec<_>>().join(" ") }));
+                        post(Ev::PageMenu(id, PageMenu { ask, items, at, link, pdf, text: text.split_whitespace().collect::<Vec<_>>().join(" ") }));
                         Ok(())
                     })),
                     t,

@@ -131,6 +131,8 @@ pub enum Ev {
     Search(u64, String),
     /// Translate the text selected on the page; the answer shows at this point of the page.
     TrText(u64, String, POINT),
+    TrPdf(u64, String),
+    PdfCopy(String),
     /// An input method is about to take back typed letters.
     UrlRetype,
     SearchEdit(usize),
@@ -347,6 +349,7 @@ pub enum Modal {
     ExtMenu,
     TranslateMenu,
     TranslateEngine,
+    PdfResult(String, String),
     MediaMenu,
     /// Right-click menu of one extension icon on the toolbar.
     ExtOne(usize),
@@ -687,6 +690,8 @@ pub struct App {
     ext_rx: std::sync::mpsc::Receiver<crate::crx::Msg>,
     tr_tx: std::sync::mpsc::Sender<(u64, String)>,
     tr_rx: std::sync::mpsc::Receiver<(u64, String)>,
+    pdf_busy: bool,
+    pdf_pending: Option<(u64, String, String)>,
     media_tx: std::sync::mpsc::Sender<MediaReply>,
     media_rx: std::sync::mpsc::Receiver<MediaReply>,
 }
@@ -873,6 +878,8 @@ impl App {
             ext_rx,
             tr_tx,
             tr_rx,
+            pdf_busy: false,
+            pdf_pending: None,
             media_tx,
             media_rx,
         };
@@ -1913,6 +1920,32 @@ impl App {
                     v.translate_text(&t, at);
                 }
             }
+            Ev::TrPdf(id, text) => {
+                if self.tabs[self.active].id != id || self.tabs[self.active].page != Page::Web {return;}
+                if self.pdf_busy {self.modals.push(Modal::Msg("正在翻译另一段 PDF 文字，请稍后再试".into()));return;}
+                if text.chars().count()>crate::translate::QUICK_MAX_CHARS {
+                    self.modals.push(Modal::Msg("选区过长，请分段选择（每次最多 4000 字符）".into()));return;
+                }
+                let pref=if self.private {crate::ai_translate::Preferences::default()} else {crate::ai_translate::Preferences::load(&self.dir)};
+                let label=crate::ai_translate::LABELS[pref.provider as usize].to_string();
+                let cfg=if pref.provider==0 {None}else{match pref.config(pref.provider){
+                    Ok(c)=>Some(c),Err(e)=>{self.modals.push(Modal::Msg(e.into()));return;}
+                }};
+                let tab=&mut self.tabs[self.active];
+                self.pdf_pending=Some((id,tab.url.clone(),label));
+                self.pdf_busy=true;tab.translating=true;
+                let (tx,hwnd)=(self.tr_tx.clone(),self.hwnd.0 as isize);
+                std::thread::spawn(move||{
+                    let result=crate::translate::translate_pdf_selection(&text,cfg.as_ref());
+                    let answer=match result {
+                        Ok(text)=>serde_json::json!({"pdfNative":true,"text":text}),
+                        Err(e)=>serde_json::json!({"pdfNative":true,"err":e}),
+                    };
+                    let _=tx.send((id,answer.to_string()));
+                    let _=unsafe{PostMessageW(Some(HWND(hwnd as _)),WM_TRANSLATE,WPARAM(0),LPARAM(0))};
+                });
+            }
+            Ev::PdfCopy(text) => {let _=crate::set_clip(self.hwnd,&text);}
             Ev::SearchEdit(i) => {
                 if let Some(u) = self.set.searches.get(i).cloned() {
                     self.search_for = Some(i);
@@ -2328,15 +2361,37 @@ impl App {
                 }
             }
             Ev::TrMsg => {
+                let mut native=false;
                 while let Ok((id, reply)) = self.tr_rx.try_recv() {
+                    if reply.contains(r#""pdfNative":true"#) {
+                        if let Ok(v)=serde_json::from_str::<serde_json::Value>(&reply) {
+                            if v["pdfNative"]==true {
+                                self.pdf_busy=false; native=true;
+                                let pending=self.pdf_pending.take();
+                                if let Some((pid,url,label))=pending {
+                                    if let Some(i)=self.index(pid).filter(|i|self.tabs[*i].url==url) {
+                                        self.tabs[i].translating=false;
+                                        if i==self.active && pid==id {
+                                            if let Some(t)=v["text"].as_str(){self.modals.push(Modal::PdfResult(label,t.into()));}
+                                            else{self.modals.push(Modal::Msg(v["err"].as_str().unwrap_or("PDF 翻译失败").into()));}
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                    }
                     if let Some(v) = self.index(id).and_then(|i| self.tabs[i].view.as_ref()) {
                         v.post_msg(&reply);
                     }
                 }
-                paint = false;
+                paint = native;
             }
             Ev::TrPage | Ev::TrBilingual => {
                 let bilingual = matches!(ev, Ev::TrBilingual);
+                if crate::translate::is_pdf_url(&self.tabs[self.active].url) {
+                    self.modals.push(Modal::Msg("PDF 阅读器：选中文字后右键「翻译所选文字」，即可在阅读器内查看译文。原 PDF 不会被修改。".into()));return;
+                }
                 let pref = if self.private { crate::ai_translate::Preferences::default() } else { crate::ai_translate::Preferences::load(&self.dir) };
                 let ai = if pref.provider == 0 { None } else {
                     match pref.config(pref.provider) {
@@ -2355,6 +2410,10 @@ impl App {
                 }
             }
             Ev::TrRestore => {
+                if self.pdf_pending.as_ref().is_some_and(|(id,_,_)|*id==self.tabs[self.active].id) {
+                    self.pdf_pending=None;
+                    self.tabs[self.active].translating=false;
+                }
                 self.cur().tr_ai = None;
                 if let Some(v) = self.cur().view.as_ref() {
                     v.translate_restore();

@@ -221,6 +221,7 @@ enum Kind {
     Keys { act: usize, chord: u32, note: String },
     /// Dialog for renaming a tab group, with one input box.
     Rename { edit: HWND, group: u8 },
+    PdfResult { edit: HWND, engine: String, text: String },
 }
 
 pub struct Pop {
@@ -2493,7 +2494,7 @@ impl App {
                     self.open_menu(v, 280, 2, Some(Hit::Meter));
                 }
                 Modal::PageMenu(id, m) => {
-                    let v = self.page_menu(id, m.ask, m.items, m.at, &m.link, &m.text);
+                    let v = self.page_menu(id, m.ask, m.items, m.at, &m.link, &m.text, m.pdf);
                     self.pop_closed = None;
                     self.menu_at = Some(m.at);
                     self.open_menu(v, 310, 9, None);
@@ -2833,6 +2834,7 @@ impl App {
                     let name = self.ext_items().into_iter().find(|e| e.0 == id).map(|e| e.1).unwrap_or_default();
                     self.open_ask(trf("Hapus {}? Pengaturan ekstensi ini ikut terhapus.", &[&name]), "Hapus", Some(Ev::Ext(ExtEv::Remove(id))), true)
                 }
+                Modal::PdfResult(engine,text) => self.open_pdf_result(engine,text),
                 Modal::Msg(t) => self.open_ask(t, "Oke", None, false),
                 Modal::ConfirmClose(id) => {
                     self.open_ask("Tab ini masih mengunduh berkas. Tutup dan batalkan unduhannya?".into(), "Tutup tab", Some(Ev::ForceClose(id)), true)
@@ -2855,7 +2857,7 @@ impl App {
     }
 
     /// The page's right-click menu: the engine's entries with Madify's icons, plus Madify's own.
-    fn page_menu(&self, id: u64, ask: Rc<engine::PageAsk>, items: Vec<engine::PageItem>, at: POINT, link: &str, text: &str) -> Vec<Item> {
+    fn page_menu(&self, id: u64, ask: Rc<engine::PageAsk>, items: Vec<engine::PageItem>, at: POINT, link: &str, text: &str, pdf: bool) -> Vec<Item> {
         let row = |glyph, text: String, key: &str, ev| Item { look: Look::Row, glyph, text, key: key.into(), on: false, ev };
         let mut v = Vec::new();
         if id != 0 && !text.is_empty() {
@@ -2864,8 +2866,11 @@ impl App {
                 short.push('…');
             }
             v.push(row("\u{E721}", trf("Cari “{}” di web", &[&short]), "", Some(Ev::Search(id, text.chars().take(500).collect()))));
-            // The translator only runs on websites.
-            if self.tabs[self.active].url.starts_with("http") && text.chars().any(char::is_alphabetic) {
+            // The built-in PDF reader is a protected WebView2 document; use native selection
+            // text and a host dialog instead of injecting JavaScript into the reader.
+            if (pdf || crate::translate::is_pdf_url(&self.tabs[self.active].url)) && text.chars().any(char::is_alphabetic) {
+                v.push(row("\u{F2B7}", "翻译所选文字".into(), "", Some(Ev::TrPdf(id,text.to_string()))));
+            } else if self.tabs[self.active].url.starts_with("http") && text.chars().any(char::is_alphabetic) {
                 // A longer text is cut off, and the dots show it.
                 let max = crate::translate::QUICK_MAX_CHARS;
                 let part = if text.chars().count() > max { text.chars().take(max - 1).chain(['…']).collect() } else { text.to_string() };
@@ -2902,7 +2907,7 @@ impl App {
             let mut it = if i.more.is_empty() {
                 Item { on: i.on, ..row(glyph, text, &key, Some(Ev::PagePick(ask.clone(), i.id))) }
             } else {
-                let m = engine::PageMenu { ask: ask.clone(), items: i.more, at, link: String::new(), text: String::new() };
+                let m = engine::PageMenu { ask: ask.clone(), items: i.more, at, link: String::new(), text: String::new(), pdf:false };
                 row(glyph, text, if lang::rtl() { "‹" } else { "›" }, Some(Ev::PageMore(m)))
             };
             if !i.live {
@@ -3108,6 +3113,29 @@ impl App {
         let _ = unsafe { SetFocus(Some(edit)) };
     }
 
+    fn open_pdf_result(&mut self, engine:String, text:String) {
+        let (w,h)=(self.s(560),self.s(310));
+        let mut r=RECT::default();
+        let _=unsafe{GetWindowRect(self.hwnd,&mut r)};
+        let p=POINT{x:(r.left+r.right-w)/2,y:(r.top+r.bottom-h)/2};
+        let inst=HINSTANCE(unsafe{GetWindowLongPtrW(self.menu,GWLP_HINSTANCE)} as *mut _);
+        let edit=unsafe{
+            CreateWindowExW(WINDOW_EX_STYLE(0),w!("EDIT"),None,
+                WS_CHILD|WS_VISIBLE|WS_VSCROLL|WINDOW_STYLE((ES_MULTILINE|ES_AUTOVSCROLL|ES_READONLY) as u32),
+                self.s(20),self.s(62),w-self.s(40),h-self.s(132),
+                Some(self.menu),None,Some(inst),None).unwrap_or_default()
+        };
+        let value=HSTRING::from(text.replace('\n',"\r\n"));
+        unsafe{
+            let _=SendMessageW(edit,WM_SETFONT,Some(WPARAM(self.fonts.ui.0.0 as usize)),Some(LPARAM(1)));
+            let _=SendMessageW(edit,WM_SETTEXT,None,Some(LPARAM(value.as_ptr() as isize)));
+            let _=SendMessageW(edit,0x00B1,Some(WPARAM(0)),Some(LPARAM(0)));
+        }
+        crate::edit_side(edit);
+        self.show_pop(Pop{kind:Kind::PdfResult{edit,engine,text},sel:0,tag:0,w,h,small:None},p);
+        let _=unsafe{SetFocus(Some(edit))};
+    }
+
     fn open_ask(&mut self, text: String, ok: &'static str, ev: Option<Ev>, cancel: bool) {
         let text = tr(&text).to_string();
         let w = self.s(430);
@@ -3129,7 +3157,7 @@ impl App {
     fn show_pop(&mut self, pop: Pop, p: POINT) {
         let (w, h) = (pop.w, pop.h);
         // Dialogs with an EDIT box must not capture the mouse, so that the box can be clicked.
-        let grab = !matches!(pop.kind, Kind::AddMark { .. } | Kind::Rename { .. });
+        let grab = !matches!(pop.kind, Kind::AddMark { .. } | Kind::Rename { .. } | Kind::PdfResult { .. });
         self.hide_suggest();
         KEYS_WAIT.set(matches!(pop.kind, Kind::Keys { .. }));
         self.pop = Some(pop);
@@ -3160,7 +3188,7 @@ impl App {
                     let _ = DestroyWindow(*title);
                     let _ = DestroyWindow(*url);
                 },
-                Kind::Rename { edit, .. } => unsafe {
+                Kind::Rename { edit, .. } | Kind::PdfResult { edit, .. } => unsafe {
                     let _ = DestroyWindow(*edit);
                 },
                 _ => {}
@@ -3248,7 +3276,7 @@ impl App {
                 let b = self.ask_buttons(p);
                 (0..2).find(|i| (*i == 1 || *cancel) && hit(&b[*i as usize], x, y)).unwrap_or(-1)
             }
-            Kind::AddMark { .. } | Kind::Rename { .. } => {
+            Kind::AddMark { .. } | Kind::Rename { .. } | Kind::PdfResult { .. } => {
                 let b = self.ask_buttons(p);
                 (0..2).find(|i| hit(&b[*i as usize], x, y)).unwrap_or(-1)
             }
@@ -3467,6 +3495,7 @@ impl App {
         let ev = match self.pop.as_mut().map(|p| &mut p.kind) {
             Some(Kind::Menu(v)) => v.get_mut(at as usize).and_then(|i| i.ev.take()),
             Some(Kind::Ask(_, _, ev, _)) if at == 1 => ev.take(),
+            Some(Kind::PdfResult { text, .. }) if at==1 => Some(Ev::PdfCopy(text.clone())),
             _ => None,
         };
         if let (Some(p), Some(Ev::PageMore(_))) = (&mut self.pop, &ev) {
@@ -3535,7 +3564,7 @@ impl App {
                     p.sel = i;
                 }
                 Kind::Ask(.., cancel) => p.sel = if *cancel { 1 - p.sel.clamp(0, 1) } else { 1 },
-                Kind::AddMark { .. } | Kind::Rename { .. } => p.sel = 1 - p.sel.clamp(0, 1),
+                Kind::AddMark { .. } | Kind::Rename { .. } | Kind::PdfResult { .. } => p.sel = 1 - p.sel.clamp(0, 1),
                 Kind::Keys { act, chord, .. } => {
                     let n = if *chord == keys::ACTS[*act].main { 2 } else { 3 };
                     p.sel = (p.sel + 1).rem_euclid(n);
@@ -3756,6 +3785,17 @@ impl App {
                         c.round(r, s(19), op(k.hover));
                     }
                     c.text(tr(["Batal", "Simpan", "Kembalikan bawaan"][i]), r, &self.fonts.semi, if i == 1 { 0xffffff } else { k.text }, CENTER);
+                }
+            }
+            Kind::PdfResult { engine, .. } => {
+                c.round2(&rect(-s(4),-s(6),p.w+s(8),s(10)),s(2),ga,gb);
+                c.text("PDF 译文",&rect(s(20),s(9),p.w-s(40),s(24)),&self.fonts.title,k.text,LEFT);
+                c.text(engine,&rect(s(22),s(35),p.w-s(40),s(18)),&self.fonts.small,k.dim,LEFT);
+                let b=self.ask_buttons(p);
+                for i in 0..2 {
+                    if p.sel==i as i32 {c.round2(&inset(&b[i],-s(3)),s(22),0x60<<24|ga&0xffffff,0x60<<24|gb&0xffffff);}
+                    if i==1 {c.round2(&b[i],s(19),ga,gb);}else{c.round(&b[i],s(19),op(k.hover));}
+                    c.text(if i==1{"复制译文"}else{"关闭"},&b[i],&self.fonts.semi,if i==1{0xffffff}else{k.text},CENTER);
                 }
             }
             Kind::Ask(text, ok, ev, cancel) => {

@@ -654,7 +654,7 @@ unsafe extern "system" fn menu_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             let _ = EndPaint(hwnd, &ps);
         }
         WM_ERASEBKGND => return LRESULT(1),
-        WM_CTLCOLOREDIT => return edit_colors(hwnd, msg, wp, lp),
+        WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => return edit_colors(hwnd, msg, wp, lp),
         WM_MOUSEMOVE => {
             let (x, y) = at_xy(hwnd, lp);
             dispatch(Ev::PopMove(x, y));
