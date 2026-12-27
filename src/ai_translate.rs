@@ -4,6 +4,8 @@ use serde_json::{json, Value};
 use std::{path::Path, sync::atomic::{AtomicU64, Ordering}, time::{Duration, Instant}};
 const FILE: &str = "translation-ai.json";
 pub const LOCAL_PROVIDER: u8 = 4;
+pub const BAIDU_PDF_PROVIDER: u8 = 5;
+pub const PDF_LABELS: [&str; 6] = ["Google 翻译", "智谱 GLM-4.7-Flash", "腾讯混元 MT-7B", "自定义 AI 接口", "Hy-MT3 本地翻译", "百度翻译"];
 pub const LOCAL_ENDPOINT: &str = "http://127.0.0.1:8089/v1/chat/completions";
 pub const LABELS: [&str; 5] = ["Google 翻译", "智谱 GLM-4.7-Flash", "腾讯混元 MT-7B", "自定义 AI 接口", "Hy-MT3 本地翻译"];
 const GLM: &str = "https://open.bigmodel.cn/api/paas/v4/chat/completions";
@@ -16,6 +18,8 @@ pub struct Preferences {
     pub keys: [String; 3],
     pub endpoint: String,
     pub model: String,
+    pub baidu_appid: String,
+    pub baidu_secret: String,
 }
 impl Preferences {
     pub fn load(dir: &Path) -> Self {
@@ -37,6 +41,13 @@ impl Preferences {
     pub fn config(&self, provider: u8) -> Result<Config, &'static str> {
         if provider == LOCAL_PROVIDER {
             return Ok(Config { provider, endpoint: LOCAL_ENDPOINT.into(), model: "Hy-MT3-1.8B".into(), key: String::new() });
+        }
+        if provider == BAIDU_PDF_PROVIDER {
+            let appid=self.baidu_appid.trim(); let key=self.baidu_secret.trim();
+            if appid.is_empty() || appid.len()>64 || !appid.bytes().all(|b|b.is_ascii_digit()) || key.is_empty() || !valid_key(key) {
+                return Err("请先填写百度翻译 APP ID 和密钥");
+            }
+            return Ok(Config{provider,endpoint:"https://fanyi-api.baidu.com/api/trans/vip/translate".into(),model:appid.into(),key:key.into()});
         }
         let (endpoint, model) = match provider {
             1 => (GLM.to_owned(), "glm-4.7-flash".to_owned()),
@@ -71,6 +82,7 @@ pub struct Config { provider: u8, endpoint: String, model: String, key: String }
 impl Config {
     pub fn batch_size(&self) -> usize { if self.provider == 2 || self.is_local() { 1 } else { 6 } }
     pub fn is_local(&self) -> bool { self.provider == LOCAL_PROVIDER }
+    pub fn is_baidu(&self) -> bool { self.provider == BAIDU_PDF_PROVIDER }
 }
 /// Native user initiation grants only this tab a bounded page-translation session.
 pub struct Session { pub id: u64, pub cfg: Config, left: usize, bytes: usize, start: Instant }
@@ -152,6 +164,43 @@ pub fn translate_local(cfg: &Config, text: &str, target: &str) -> Result<String,
     })?;
     content(&raw).map_err(|e| format!("本地翻译：{e}"))
 }
+// Baidu official text API: the secret stays in DPAPI/native code; only the MD5 signature
+// required by this legacy protocol is sent. No redirects, no fallback, no whole-document upload.
+fn baidu_sign(appid:&str,text:&str,salt:&str,key:&str)->Result<String,String>{
+    use windows::Win32::Security::Cryptography::{BCryptHash,BCRYPT_MD5_ALG_HANDLE};
+    let input=format!("{appid}{text}{salt}{key}");
+    let mut out=[0u8;16];
+    if unsafe{BCryptHash(BCRYPT_MD5_ALG_HANDLE,None,input.as_bytes(),&mut out)}.0<0 {
+        return Err("百度翻译签名生成失败".into());
+    }
+    Ok(out.iter().map(|b|format!("{b:02x}")).collect())
+}
+fn baidu_response(raw:&[u8])->Result<String,String>{
+    let v:Value=serde_json::from_slice(raw).map_err(|_|"百度翻译响应格式错误".to_string())?;
+    if let Some(code)=v["error_code"].as_str().or_else(||v["error_code"].as_u64().map(|_|"API error")){
+        return Err(format!("百度翻译失败（{code}），请检查服务权限、密钥或额度"));
+    }
+    let a=v["trans_result"].as_array().ok_or("百度未返回译文")?;
+    let lines:Vec<&str>=a.iter().map(|x|x["dst"].as_str().ok_or("百度译文格式错误")).collect::<Result<_,_>>()?;
+    if lines.is_empty() || lines.iter().all(|s|s.trim().is_empty()){return Err("百度译文为空".into());}
+    Ok(lines.join("\n"))
+}
+pub fn translate_baidu(cfg:&Config,text:&str,target:&str,stop:Option<&std::sync::atomic::AtomicBool>)->Result<String,String>{
+    if !cfg.is_baidu() || text.trim().is_empty() || text.chars().count()>1000{return Err("百度翻译选区过长或为空".into());}
+    static LAST:std::sync::Mutex<Option<Instant>>=std::sync::Mutex::new(None);
+    static SALT:AtomicU64=AtomicU64::new(1);
+    let mut last=LAST.lock().map_err(|_|"百度翻译暂不可用")?;
+    if let Some(t)=*last {std::thread::sleep(Duration::from_millis(1050).saturating_sub(t.elapsed()));}
+    if stop.is_some_and(|s|s.load(Ordering::Acquire)){return Err("已取消翻译".into());}
+    let salt=format!("{}{}",crate::store::now(),SALT.fetch_add(1,Ordering::Relaxed));
+    let sign=baidu_sign(&cfg.model,text,&salt,&cfg.key)?;
+    let to=if target=="en"{"en"}else{"zh"};
+    let body=format!("q={}&from=auto&to={to}&appid={}&salt={salt}&sign={sign}",crate::translate::form_encode(text),cfg.model);
+    *last=Some(Instant::now());
+    let raw=crate::google::http_no_redirect("POST",&cfg.endpoint,"Content-Type: application/x-www-form-urlencoded",body.as_bytes(),1_000_000)
+        .map_err(|e|if e.starts_with("HTTP "){format!("百度翻译接口 {e}")}else{"百度翻译网络连接失败".into()})?;
+    baidu_response(&raw)
+}
 pub fn translate(cfg: &Config, texts: &[String]) -> Result<(Vec<String>, String), String> {
     if texts.is_empty() || texts.len() > cfg.batch_size() { return Err("AI 请求段落过多".into()); }
     if cfg.is_local() {
@@ -178,6 +227,15 @@ pub fn translate(cfg: &Config, texts: &[String]) -> Result<(Vec<String>, String)
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn baidu_official_signature_and_response() {
+        assert_eq!(baidu_sign("2015063000000001","apple","1435660288","12345678").unwrap(),"f89f9594663708c1605f3d736d01d2d4");
+        let mut p=Preferences::default();
+        assert!(!p.ready(BAIDU_PDF_PROVIDER));
+        p.baidu_appid="123".into();p.baidu_secret="demo-key".into();
+        let c=p.config(BAIDU_PDF_PROVIDER).unwrap();assert!(c.is_baidu());assert!(!c.is_local());
+        assert_eq!(baidu_response(r#"{"trans_result":[{"dst":"甲"},{"dst":"乙"}]}"#.as_bytes()).unwrap(),"甲\n乙");
+        assert!(baidu_response(br#"{"error_code":"54001"}"#).is_err());
+    }
     #[test] fn rejects_unsafe_endpoint_and_key() {
         assert_eq!(endpoint("https://api.example.com/v1").unwrap(), "https://api.example.com/v1/chat/completions");
         for s in ["http://example.com","https://user@evil.com/v1","https://example.com?key=a","https://example.com#fragment","https://example.com\r\nbad"] { assert!(endpoint(s).is_none()); }

@@ -134,6 +134,8 @@ pub enum Ev {
     TrPdf(u64, String, POINT),
     TogglePdfPanel(u64),
     PdfPanelCopy,
+    PdfEngine(u8),
+    PdfEngineMenu,
     PdfCopy(String),
     /// An input method is about to take back typed letters.
     UrlRetype,
@@ -351,6 +353,7 @@ pub enum Modal {
     ExtMenu,
     TranslateMenu,
     TranslateEngine,
+    PdfEngineMenu,
     PdfResult(String, String, POINT),
     MediaMenu,
     /// Right-click menu of one extension icon on the toolbar.
@@ -383,7 +386,7 @@ pub const SEEK_ID: i32 = 2;
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Hit {
     Tab(u64), TabClose(u64), TabAudio(u64), NewTab, Side, Back, Forward, Reload, Home, Star, Reader, Translate, Media, Menu, Omni, Tool(u8),
-    PdfSplit, PdfClose, PdfCopy,
+    PdfSplit, PdfClose, PdfCopy, PdfEngine,
     Mark(usize), Folder(usize), MoreMarks(usize), Wall, Row(usize), RowDel(usize), ClearHistory, AddMark, Seek, SeekClear, Bar,
     Close, Max, Min, Meter, Burn, Shield, Nav(usize), Set(u8, u8), Group(u8),
     Downloads, PickDns, Upgrade, NoNews, Dl(usize, u8), Ext(usize, u8), Intro(u8), Login, Logout,
@@ -705,9 +708,10 @@ struct PdfPanel {
     id:u64, url:String, edit:HWND, watch:u64,
     stop:std::sync::Arc<std::sync::atomic::AtomicBool>,
     last:String, queued:Option<String>, result:String,
+    provider:u8, job:Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 impl Drop for PdfPanel {
-    fn drop(&mut self){self.stop.store(true,std::sync::atomic::Ordering::Release);}
+    fn drop(&mut self){self.stop.store(true,std::sync::atomic::Ordering::Release);if let Some(job)=&self.job{job.store(true,std::sync::atomic::Ordering::Release);}}
 }
 
 pub fn post(ev: Ev) {
@@ -1944,6 +1948,26 @@ impl App {
             Ev::PdfPanelCopy => {
                 if let Some(p)=&self.pdf_panel{if !p.result.is_empty(){let _=crate::set_clip(self.hwnd,&p.result);}}
             }
+            Ev::PdfEngineMenu => {if self.pdf_panel.is_some(){self.modals.push(Modal::PdfEngineMenu);}}
+            Ev::PdfEngine(provider) => {
+                if provider as usize >= crate::ai_translate::PDF_LABELS.len() || (self.private && provider!=crate::ai_translate::LOCAL_PROVIDER){return;}
+                let pref=if self.private{crate::ai_translate::Preferences::default()}else{crate::ai_translate::Preferences::load(&self.dir)};
+                if provider!=0 && !pref.ready(provider) {
+                    self.modals.push(Modal::Msg("请先在引擎菜单中配置该服务的账号或 API Key".into()));return;
+                }
+                if let Some(p)=&mut self.pdf_panel {
+                    if p.provider==provider{return;}
+                    if let Some(job)=p.job.take(){job.store(true,std::sync::atomic::Ordering::Release);}
+                    if self.pdf_pending.as_ref().is_some_and(|(id,_,_,_,_,side)|*id==p.id && *side){
+                        self.pdf_pending=None;
+                        self.tabs[self.active].translating=false;
+                    }
+                    p.provider=provider;p.queued=None;p.result.clear();
+                    let (id,text)=(p.id,p.last.clone());
+                    if text.is_empty(){self.set_pdf_panel_text("划选左侧原文，松开鼠标即可翻译。",false);}
+                    else{self.handle(Ev::TrPdf(id,text,POINT::default()));}
+                }
+            }
             Ev::TrPdf(id, text, at) => {
                 if self.tabs[self.active].id != id || self.tabs[self.active].page != Page::Web {return;}
                 let side=self.pdf_panel.as_ref().is_some_and(|p|p.id==id);
@@ -1962,13 +1986,13 @@ impl App {
                     return;
                 }
                 let mut pref=if self.private {crate::ai_translate::Preferences::default()} else {crate::ai_translate::Preferences::load(&self.dir)};
-                // Live selections always use the explicitly labelled local engine, never cloud.
-                if side{pref.provider=crate::ai_translate::LOCAL_PROVIDER;}
-                let label=crate::ai_translate::LABELS[pref.provider as usize].to_string();
+                // Remote providers are selected only by a native sidebar action; default is local.
+                if let Some(p)=self.pdf_panel.as_ref().filter(|p|p.id==id){pref.provider=p.provider;}
+                let label=crate::ai_translate::PDF_LABELS[pref.provider as usize].to_string();
                 let cfg=if pref.provider==0 {None}else{match pref.config(pref.provider){
-                    Ok(c)=>Some(c),Err(e)=>{self.modals.push(Modal::Msg(e.into()));return;}
+                    Ok(c)=>Some(c),Err(e)=>{if side{self.set_pdf_panel_text(e,false);}else{self.modals.push(Modal::Msg(e.into()));}return;}
                 }};
-                let stop=self.pdf_panel.as_ref().filter(|p|p.id==id).map(|p|p.stop.clone());
+                let stop=self.pdf_panel.as_mut().filter(|p|p.id==id).map(|p|{let job=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));p.job=Some(job.clone());job});
                 let tab=&mut self.tabs[self.active];
                 self.pdf_pending=Some((id,tab.url.clone(),label,at,text.clone(),side));
                 self.pdf_busy=true;tab.translating=true;
@@ -2497,7 +2521,7 @@ impl App {
             Ev::TrConfig(marker) => {
                 if !self.private {
                     let pref = crate::ai_translate::Preferences::load(&self.dir);
-                    let value = match marker { ui::TR_ENDPOINT => pref.endpoint, ui::TR_MODEL => pref.model, _ => String::new() };
+                    let value = match marker { ui::TR_ENDPOINT => pref.endpoint, ui::TR_MODEL => pref.model, ui::TR_BAIDU_ID => pref.baidu_appid, _ => String::new() };
                     self.open_name(marker, &value);
                 }
             }
@@ -3337,8 +3361,9 @@ impl App {
         static WATCH:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
         let watch=WATCH.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
         let stop=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        self.pdf_panel=Some(PdfPanel{id,url,edit,watch,stop:stop.clone(),last:String::new(),queued:None,result:String::new()});
-        self.set_pdf_panel_text("划选左侧原文，松开鼠标即可翻译。\n\n拖动中间分隔线调节宽度。\n\n扫描件需有可选文本层。仅使用本地 Hy-MT3，不回退云端。",false);
+        self.pdf_panel=Some(PdfPanel{id,url,edit,watch,stop:stop.clone(),last:String::new(),queued:None,result:String::new(),provider:crate::ai_translate::LOCAL_PROVIDER,job:None});
+        self.set_pdf_panel_text("划选左侧原文，松开鼠标即可翻译。\n\n拖动中间分隔线调节宽度。\n\n扫描件需有可选文本层。
+默认本地 Hy-MT3；点击引擎名称切换。在线服务只接收选中文本。",false);
         crate::pdf_watch::start(self.hwnd.0 as isize,id,watch,stop,self.tr_tx.clone());
     }
     fn close_pdf_panel(&mut self){
@@ -3771,6 +3796,7 @@ impl App {
             Hit::PdfSplit => {}
             Hit::PdfClose => self.close_pdf_panel(),
             Hit::PdfCopy => self.handle(Ev::PdfPanelCopy),
+            Hit::PdfEngine => self.handle(Ev::PdfEngineMenu),
             Hit::Tab(_) | Hit::Omni | Hit::Seek | Hit::Bar => {}
             Hit::SeekClear => self.handle(Ev::SeekClear),
             Hit::TabClose(id) => {

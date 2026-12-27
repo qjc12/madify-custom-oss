@@ -9,6 +9,8 @@ pub(super) const TR_KEY_HUNYUAN: u8 = 241;
 pub(super) const TR_KEY_CUSTOM: u8 = 242;
 pub(super) const TR_ENDPOINT: u8 = 243;
 pub(super) const TR_MODEL: u8 = 244;
+pub(super) const TR_BAIDU_ID: u8 = 245;
+pub(super) const TR_BAIDU_SECRET: u8 = 246;
 pub(super) const FOLDER_NEW: u8 = 254;
 const AWAKE_NEW: u8 = 252;
 /// Add one of the user's own search engines, or edit it when `search_for` is set.
@@ -692,7 +694,11 @@ impl App {
             c.fill(&rect(0,0,pdf_w,(r.bottom-top).max(1)),k.page);
             c.fill(&rect(0,0,s(7),(r.bottom-top).max(1)),lerp(k.bar,k.text,0.12));
             c.text("PDF 分栏翻译",&rect(s(16),s(8),pdf_w-s(104),s(28)),&self.fonts.title,k.text,LEFT);
-            c.text("Hy-MT3 本地 · 划选即译",&rect(s(16),s(39),pdf_w-s(30),s(18)),&self.fonts.small,k.dim,LEFT);
+            let provider=self.pdf_panel.as_ref().map_or(crate::ai_translate::LOCAL_PROVIDER,|p|p.provider);
+            let label=format!("{}  ▾",crate::ai_translate::PDF_LABELS[provider as usize]);
+            let er=rect(s(14),s(38),pdf_w-s(28),s(24));
+            c.text(&label,&er,&self.fonts.small,self.ac(),LEFT);
+            self.hits.push((rect(x+s(14),top+s(38),pdf_w-s(28),s(24)),Hit::PdfEngine));
             let ready=self.pdf_panel.as_ref().is_some_and(|p|!p.result.is_empty());
             c.text("复制",&rect(pdf_w-s(82),s(8),s(38),s(28)),&self.fonts.small,if ready{k.text}else{k.dim},CENTER);
             c.text("\u{E711}",&rect(pdf_w-s(39),s(8),s(28),s(28)),&self.fonts.icon,k.text,CENTER);
@@ -2742,7 +2748,7 @@ impl App {
                     if crate::translate::is_pdf_url(&t.url) || self.pdf_panel.as_ref().is_some_and(|p|p.id==t.id) {
                         let active=self.pdf_panel.is_some();
                         let mut v=vec![Item{look:Look::Row,glyph:"\u{E8A9}",text:if active{"关闭 PDF 分栏翻译"}else{"开启 PDF 分栏翻译"}.into(),key:String::new(),on:active,ev:Some(Ev::TogglePdfPanel(t.id))}];
-                        v.push(Item{look:Look::Row,glyph:"",text:"划选文字自动本地翻译".into(),key:String::new(),on:false,ev:None});
+                        v.push(Item{look:Look::Row,glyph:"",text:"划选文字自动翻译 · 默认本地".into(),key:String::new(),on:false,ev:None});
                         v.push(Item{look:Look::Row,glyph:"\u{E713}",text:"其他翻译引擎 ›".into(),key:String::new(),on:false,ev:Some(Ev::TrEngine)});
                         self.open_menu(v,330,13,Some(Hit::Translate));continue;
                     }
@@ -2771,6 +2777,26 @@ impl App {
                         v.push(row("\u{E713}", &format!("引擎：{} ›", crate::ai_translate::LABELS[pref.provider as usize]),false,Some(Ev::TrEngine)));
                     }
                     self.open_menu(v, 320, 13, Some(Hit::Translate));
+                }
+                Modal::PdfEngineMenu => {
+                    let Some(p)=&self.pdf_panel else{continue};
+                    let pref=if self.private{crate::ai_translate::Preferences::default()}else{crate::ai_translate::Preferences::load(&self.dir)};
+                    let row=|glyph,text:&str,on,ev|Item{look:Look::Row,glyph,text:text.into(),key:String::new(),on,ev};
+                    let mut v=vec![row("","PDF 翻译引擎",false,None)];
+                    for idx in [4u8,0,5,1,2,3]{
+                        if self.private && idx!=4{continue;}
+                        let ready=pref.ready(idx);let label=crate::ai_translate::PDF_LABELS[idx as usize];
+                        let name=if ready{label.to_string()}else{format!("{label} · 未配置")};
+                        v.push(row("",&name,p.provider==idx,Some(Ev::PdfEngine(idx))));
+                    }
+                    if !self.private {
+                        v.push(sep());
+                        v.push(row("","在线引擎仅发送选区，可能消耗额度",false,None));
+                        v.push(row("\u{E192}","百度 APP ID",false,Some(Ev::TrConfig(TR_BAIDU_ID))));
+                        v.push(row("\u{E192}","百度密钥",false,Some(Ev::TrConfig(TR_BAIDU_SECRET))));
+                        v.push(row("\u{E713}","配置其他 API 引擎",false,Some(Ev::TrEngine)));
+                    }
+                    self.open_menu(v,340,57,Some(Hit::PdfEngine));
                 }
                 Modal::TranslateEngine => {
                     let pref = crate::ai_translate::Preferences::load(&self.dir);
@@ -3124,7 +3150,7 @@ impl App {
         let edit = unsafe {
             CreateWindowExW(
                 WINDOW_EX_STYLE(0), w!("EDIT"), None,
-                WS_CHILD | WS_VISIBLE | WINDOW_STYLE((ES_AUTOHSCROLL | if (TR_KEY_GLM..=TR_KEY_CUSTOM).contains(&group) { ES_PASSWORD } else { 0 }) as u32),
+                WS_CHILD | WS_VISIBLE | WINDOW_STYLE((ES_AUTOHSCROLL | if (TR_KEY_GLM..=TR_KEY_CUSTOM).contains(&group) || group==TR_BAIDU_SECRET { ES_PASSWORD } else { 0 }) as u32),
                 self.s(20), self.s(50), w - self.s(40), self.s(30),
                 Some(self.menu), None, Some(inst), None,
             ).unwrap_or_default()
@@ -3463,7 +3489,7 @@ impl App {
             let (ed, g) = (*edit, *group);
             if at == 1 {
                 let name = win_text(ed);
-                if (TR_KEY_GLM..=TR_MODEL).contains(&g) {
+                if (TR_KEY_GLM..=TR_BAIDU_SECRET).contains(&g) {
                     let mut pref=crate::ai_translate::Preferences::load(&self.dir);
                     let clean=name.trim();
                     let valid = match g {
@@ -3473,6 +3499,8 @@ impl App {
                             pref.endpoint=clean.to_string(); true
                         }
                         TR_MODEL if crate::ai_translate::valid_model(clean) => {pref.model=clean.to_string(); true}
+                        TR_BAIDU_ID if clean.len()<=64 && clean.bytes().all(|b|b.is_ascii_digit()) => {if pref.baidu_appid!=clean{pref.baidu_secret.clear();}pref.baidu_appid=clean.to_string();true}
+                        TR_BAIDU_SECRET if crate::ai_translate::valid_key(clean) => {pref.baidu_secret=clean.to_string();true}
                         _ => false,
                     };
                     if valid && pref.save(&self.dir) {
@@ -3481,7 +3509,7 @@ impl App {
                                 if let Some(v)=&t.view { v.translate_restore(); }
                             }
                         }
-                        self.modals.push(Modal::TranslateEngine);
+                        self.modals.push(if g>=TR_BAIDU_ID && self.pdf_panel.is_some(){Modal::PdfEngineMenu}else{Modal::TranslateEngine});
                     } else {
                         self.modals.push(Modal::Msg("配置无效或保存失败，请检查输入".into()));
                     }
@@ -3749,6 +3777,8 @@ impl App {
                     TR_KEY_CUSTOM => ("自定义 API Key","仅本机加密保存；留空保存可清除","保存"),
                     TR_ENDPOINT => ("自定义 API 地址","HTTPS Base URL 或完整 chat/completions 地址","保存"),
                     TR_MODEL => ("模型名称","例如 glm-4.7-flash，选择模型前核对价格","保存"),
+                    TR_BAIDU_ID => ("百度翻译 APP ID","在百度翻译开放平台申请通用文本翻译服务","保存"),
+                    TR_BAIDU_SECRET => ("百度翻译密钥","仅本机加密保存；留空保存可清除","保存"),
                     PROFILE_NEW => (tr("Profil baru"), tr("Nama profil"), tr("Buat")),
                     AWAKE_NEW => (tr("Situs yang tidak ditidurkan"), tr("Alamat situs, misalnya spotify.com"), tr("Tambah")),
                     SEARCH_NEW => (tr("Mesin pencari sendiri"), tr("Alamat pencarian, dengan %s di tempat kata kunci"), tr("Simpan")),
