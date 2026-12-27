@@ -4,6 +4,11 @@ use super::*;
 
 /// `group` marker on the Rename popup that means "create a new profile" instead of renaming a group.
 const PROFILE_NEW: u8 = 255;
+pub(super) const TR_KEY_GLM: u8 = 240;
+pub(super) const TR_KEY_HUNYUAN: u8 = 241;
+pub(super) const TR_KEY_CUSTOM: u8 = 242;
+pub(super) const TR_ENDPOINT: u8 = 243;
+pub(super) const TR_MODEL: u8 = 244;
 pub(super) const FOLDER_NEW: u8 = 254;
 const AWAKE_NEW: u8 = 252;
 /// Add one of the user's own search engines, or edit it when `search_for` is set.
@@ -750,13 +755,13 @@ impl App {
             c.logo(r.left + s(16), r.top + s(11), s(32));
             let close = rect(r.right - s(42), r.top + s(11), s(32), s(32));
             self.button(&c, close, "\u{E8BB}", Hit::NoNews, true, Some(k.dim));
-            let label = if self.fetching { "Mengunduh…" } else { "Perbarui" };
+            let label = "查看更新";
             let bw = c.text_width(tr(label), &self.fonts.semi) + s(62);
             let b = rect(close.left - s(8) - bw, r.top + s(9), bw, s(36));
             self.pill(&c, b, "\u{E896}", label, Hit::Upgrade, !self.fetching);
             let l = r.left + s(62);
             c.text(&trf("Madify {} sudah tersedia", &[&v]), &RECT { left: l, top: r.top + s(8), right: b.left - s(10), bottom: r.top + s(29) }, &self.fonts.bold, k.text, LEFT);
-            let sub = tr("Madify dibuka ulang setelah diperbarui, tab kamu tetap ada");
+            let sub = "定制版合并测试后更新，保留双语翻译";
             c.text(sub, &RECT { left: l, top: r.top + s(28), right: b.left - s(10), bottom: r.top + s(47) }, &self.fonts.small, k.dim, LEFT);
         }
 
@@ -2724,15 +2729,43 @@ impl App {
                     } else {
                         item("\u{F2B7}", "Terjemahkan halaman", &keys::text(Cmd::Translate), Some(Ev::TrPage))
                     }];
+                    if !t.translating {
+                        if t.translated && t.bilingual {
+                            v.push(item("\u{F2B7}", "Terjemahkan halaman", "", Some(Ev::TrPage)));
+                        } else {
+                            v.push(item("\u{E8A9}", "Terjemahan dwibahasa", "", Some(Ev::TrBilingual)));
+                        }
+                    }
                     let row = |glyph, text: &str, on, ev| Item { look: Look::Row, glyph, text: tr(text).into(), key: String::new(), on, ev };
                     v.push(row("\u{E8AC}", "Terjemahan cepat saat memilih teks", self.set.tr_quick, Some(Ev::TrQuick)));
                     v.push(sep());
                     v.push(row("", "Bahasa tujuan", false, None));
-                    let now = crate::translate::valid_target(&self.set.tr_lang);
-                    for (code, name) in crate::translate::TARGETS {
-                        v.push(row("", name, now == code, Some(Ev::TrLang(code.into()))));
+                    v.push(row("", "简体中文", true, None));
+                    if !self.private {
+                        let pref = crate::ai_translate::Preferences::load(&self.dir);
+                        v.push(sep());
+                        v.push(row("\u{E713}", &format!("引擎：{} ›", crate::ai_translate::LABELS[pref.provider as usize]),false,Some(Ev::TrEngine)));
                     }
-                    self.open_menu(v, 300, 13, Some(Hit::Translate));
+                    self.open_menu(v, 320, 13, Some(Hit::Translate));
+                }
+                Modal::TranslateEngine => {
+                    let pref = crate::ai_translate::Preferences::load(&self.dir);
+                    let row = |glyph, text: &str, on, ev| Item { look: Look::Row, glyph, text: text.into(), key: String::new(), on, ev };
+                    let mut v = vec![row("", "网页翻译引擎（划词仍用 Google）", false, None)];
+                    for (idx,label) in crate::ai_translate::LABELS.iter().enumerate() {
+                        let name = if pref.ready(idx as u8) { label.to_string() } else { format!("{label} · 未配置") };
+                        v.push(row("", &name, pref.provider == idx as u8, Some(Ev::TrProvider(idx as u8))));
+                    }
+                    v.push(sep());
+                    v.push(row("", "AI 会发送待翻译网页文字至所选服务",false,None));
+                    if (1..=3).contains(&pref.provider) {
+                        v.push(row("\u{E192}", "设置 / 清除 API Key",false,Some(Ev::TrConfig(TR_KEY_GLM + pref.provider - 1))));
+                    }
+                    if pref.provider == 3 {
+                        v.push(row("", "自定义 API 地址 (HTTPS)",false,Some(Ev::TrConfig(TR_ENDPOINT))));
+                        v.push(row("", "自定义模型名称",false,Some(Ev::TrConfig(TR_MODEL))));
+                    }
+                    self.open_menu(v, 365, 18, Some(Hit::Translate));
                 }
                 Modal::MediaMenu => {
                     let row = |glyph, text, key: &str, ev| Item { look: Look::Row, glyph, text, key: key.into(), on: false, ev };
@@ -3053,7 +3086,7 @@ impl App {
         let edit = unsafe {
             CreateWindowExW(
                 WINDOW_EX_STYLE(0), w!("EDIT"), None,
-                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                WS_CHILD | WS_VISIBLE | WINDOW_STYLE((ES_AUTOHSCROLL | if (TR_KEY_GLM..=TR_KEY_CUSTOM).contains(&group) { ES_PASSWORD } else { 0 }) as u32),
                 self.s(20), self.s(50), w - self.s(40), self.s(30),
                 Some(self.menu), None, Some(inst), None,
             ).unwrap_or_default()
@@ -3359,7 +3392,29 @@ impl App {
             let (ed, g) = (*edit, *group);
             if at == 1 {
                 let name = win_text(ed);
-                if g == PROFILE_NEW {
+                if (TR_KEY_GLM..=TR_MODEL).contains(&g) {
+                    let mut pref=crate::ai_translate::Preferences::load(&self.dir);
+                    let clean=name.trim();
+                    let valid = match g {
+                        TR_KEY_GLM..=TR_KEY_CUSTOM if crate::ai_translate::valid_key(clean) => { pref.keys[(g - TR_KEY_GLM) as usize]=clean.to_string(); true }
+                        TR_ENDPOINT if crate::ai_translate::endpoint(clean).is_some() => {
+                            if pref.endpoint != clean { pref.keys[2].clear(); }
+                            pref.endpoint=clean.to_string(); true
+                        }
+                        TR_MODEL if crate::ai_translate::valid_model(clean) => {pref.model=clean.to_string(); true}
+                        _ => false,
+                    };
+                    if valid && pref.save(&self.dir) {
+                        for t in &mut self.tabs {
+                            if t.tr_ai.take().is_some() {
+                                if let Some(v)=&t.view { v.translate_restore(); }
+                            }
+                        }
+                        self.modals.push(Modal::TranslateEngine);
+                    } else {
+                        self.modals.push(Modal::Msg("配置无效或保存失败，请检查输入".into()));
+                    }
+                } else if g == PROFILE_NEW {
                     let clean = crate::store::clean_profile(&name);
                     if !clean.is_empty() && clean != "default" {
                         self.switch_profile(&clean);
@@ -3617,6 +3672,11 @@ impl App {
             }
             Kind::Rename { group, .. } => {
                 let (head, label, ok) = match *group {
+                    TR_KEY_GLM => ("智谱 GLM API Key","仅本机加密保存；留空保存可清除","保存"),
+                    TR_KEY_HUNYUAN => ("硅基流动 API Key","仅本机加密保存；留空保存可清除","保存"),
+                    TR_KEY_CUSTOM => ("自定义 API Key","仅本机加密保存；留空保存可清除","保存"),
+                    TR_ENDPOINT => ("自定义 API 地址","HTTPS Base URL 或完整 chat/completions 地址","保存"),
+                    TR_MODEL => ("模型名称","例如 glm-4.7-flash，选择模型前核对价格","保存"),
                     PROFILE_NEW => (tr("Profil baru"), tr("Nama profil"), tr("Buat")),
                     AWAKE_NEW => (tr("Situs yang tidak ditidurkan"), tr("Alamat situs, misalnya spotify.com"), tr("Tambah")),
                     SEARCH_NEW => (tr("Mesin pencari sendiri"), tr("Alamat pencarian, dengan %s di tempat kata kunci"), tr("Simpan")),

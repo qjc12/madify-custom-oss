@@ -1126,8 +1126,8 @@ impl View {
         TR_CFG.with(|c| crate::translate::init_js(&c.borrow().0, c.borrow().1, LOOK.get().0))
     }
     /// Install the translator on this page if it is not there yet, then translate.
-    pub fn translate_page(&self, target: &str) {
-        let msg = serde_json::json!({ "__madify_tr": true, "cmd": "translate", "tl": crate::translate::valid_target(target) }).to_string();
+    pub fn translate_page(&self, target: &str, bilingual: bool, session: u64, batch_size: usize) {
+        let msg = serde_json::json!({ "__madify_tr": true, "cmd": "translate", "tl": crate::translate::valid_target(target), "bilingual": bilingual, "session": session, "batchSize": batch_size }).to_string();
         let web = self.web.clone();
         let done = ExecuteScriptCompletedHandler::create(Box::new(move |_, _| unsafe { web.PostWebMessageAsJson(&HSTRING::from(&msg)) }));
         let _ = unsafe { self.web.ExecuteScript(&HSTRING::from(Self::translate_js()), &done) };

@@ -190,6 +190,7 @@ fn parse_quick(raw: &[u8], tl: &str) -> Result<QuickRes, String> {
             }
         }
     }
+    if text.trim().is_empty() { return Err("empty translation".into()); }
     let src = v.get(2).and_then(Value::as_str).unwrap_or("").to_string();
     let mut dict = Vec::new();
     if let Some(entries) = v.get(1).and_then(Value::as_array) {
@@ -249,7 +250,9 @@ pub fn translate_quick(text: &str, target: &str, auto_flip: bool) -> Result<Quic
     Ok(res)
 }
 
-pub fn handle_req(raw: &str) -> Option<String> {
+#[cfg(test)]
+pub fn handle_req(raw: &str) -> Option<String> { handle_req_engine(raw, None) }
+pub fn handle_req_engine(raw: &str, ai: Option<crate::ai_translate::Config>) -> Option<String> {
     let v: Value = serde_json::from_str(raw).ok()?;
     if v.get("__madify_tr").and_then(Value::as_bool) != Some(true) {
         return None;
@@ -258,6 +261,10 @@ pub fn handle_req(raw: &str) -> Option<String> {
     let rid = v.get("rid").and_then(Value::as_u64).unwrap_or(0);
     let gen = v.get("gen").and_then(Value::as_u64).unwrap_or(0);
     let tl = v.get("tl").and_then(Value::as_str).unwrap_or("");
+    let session = v.get("session").and_then(Value::as_u64).unwrap_or(0);
+    let doc = v.get("doc").and_then(Value::as_str).unwrap_or("").chars().take(100).collect::<String>();
+    let err = |e: &str| Some(json!({"__madify_tr":true,"kind":kind,"rid":rid,"gen":gen,"doc":doc,"err":e}).to_string());
+    if kind == "batch" && session != 0 && ai.is_none() { return err("AI 翻译会话已结束，请重新点击翻译"); }
     // Guard: released automatically when this function ends.
     struct Job;
     impl Drop for Job {
@@ -269,7 +276,7 @@ pub fn handle_req(raw: &str) -> Option<String> {
     let full = RUNNING.fetch_add(1, Ordering::Relaxed) >= JOBS;
     let _job = Job;
     if full {
-        return Some(json!({ "__madify_tr": true, "kind": kind, "rid": rid, "gen": gen, "err": "busy" }).to_string());
+        return err("busy");
     }
     let reply = match kind {
         "batch" => {
@@ -282,7 +289,8 @@ pub fn handle_req(raw: &str) -> Option<String> {
                 .take(BATCH_MAX_ITEMS + 1)
                 .map(String::from)
                 .collect();
-            match translate_batch(&texts, tl) {
+            let result = match &ai { Some(cfg) => crate::ai_translate::translate(cfg, &texts), None => translate_batch(&texts, tl) };
+            match result {
                 Ok((items, src)) => json!({ "__madify_tr": true, "kind": "batch", "rid": rid, "gen": gen, "items": items, "src": src }),
                 Err(e) => json!({ "__madify_tr": true, "kind": "batch", "rid": rid, "gen": gen, "err": e }),
             }
@@ -297,6 +305,8 @@ pub fn handle_req(raw: &str) -> Option<String> {
         }
         _ => return None,
     };
+    let mut reply = reply;
+    reply["doc"] = json!(doc);
     Some(reply.to_string())
 }
 
@@ -321,11 +331,12 @@ if(window.__madifyTrInit||window.top!==window||!/^https?:$/i.test(location.proto
 window.__madifyTrInit=true;
 const CFG=__MADIFY_TR_CFG__;
 const LANGS=CFG.langs||[];
+const DOC=String(Date.now())+'-'+Math.random().toString(36).slice(2);
 const SKIP_TAG=new Set(['SCRIPT','STYLE','NOSCRIPT','TEXTAREA','INPUT','SELECT','OPTION','CODE','PRE','KBD','SAMP','VAR','SVG','MATH','CANVAS','IFRAME','AUDIO','VIDEO']);
-const SKIP_ATTR='[contenteditable]:not([contenteditable="false"]),[translate="no"],.notranslate,#__madify_tr_host__';
-const ST={on:false,busy:false,tl:CFG.tl||'en',quick:CFG.quick!==false,dark:!!CFG.dark,gen:0,rid:0,pending:new Map(),cache:new Map(),orig:new WeakMap(),nodes:new Set(),origTitle:null,obs:null,obsTimer:0,inflight:0,lastSel:'',lastRect:null,selTimer:0,toastTimer:0,btn:null,card:null,toast:null,host:null,shadow:null};
+const SKIP_ATTR='[data-madify-bilingual],[contenteditable]:not([contenteditable="false"]),[translate="no"],.notranslate,#__madify_tr_host__';
+const ST={session:0,batchSize:32,on:false,busy:false,bilingual:false,bilingualCards:new Map(),bilingualCache:new Map(),bilingualRunning:0,bilingualRescan:false,tl:CFG.tl||'en',quick:CFG.quick!==false,dark:!!CFG.dark,gen:0,rid:0,pending:new Map(),cache:new Map(),orig:new WeakMap(),nodes:new Set(),origTitle:null,obs:null,obsTimer:0,inflight:0,lastSel:'',lastRect:null,selTimer:0,quickToken:0,toastTimer:0,btn:null,card:null,toast:null,host:null,shadow:null};
 const post=m=>{try{window.chrome.webview.postMessage(m)}catch(e){}};
-const sendState=()=>post({__madify_tr:true,kind:'state',on:ST.on,busy:ST.busy});
+const sendState=()=>post({__madify_tr:true,kind:'state',on:ST.on,busy:ST.busy,bilingual:ST.bilingual});
 const langLabel=c=>{const h=LANGS.find(l=>l.c.toLowerCase()===(c||'').toLowerCase());return h?h.n:(c||'').toUpperCase();};
 const shortCode=c=>(c||'').split('-')[0].toUpperCase()||'?';
 function ensureUI(){
@@ -394,7 +405,7 @@ function showToast(msg,isErr,ms){
 }
 function hideToast(){if(ST.toast)ST.toast.style.display='none';clearTimeout(ST.toastTimer);}
 function hideBtn(){if(ST.btn)ST.btn.style.display='none';}
-function hideQuick(){hideBtn();if(ST.card)ST.card.style.display='none';}
+function hideQuick(){ST.quickToken++;hideBtn();if(ST.card)ST.card.style.display='none';}
 function clampPos(x,y,w,h){
   const vw=window.innerWidth,vh=window.innerHeight;
   return [Math.max(8,Math.min(x,vw-w-8)),Math.max(8,Math.min(y,vh-h-8))];
@@ -402,8 +413,9 @@ function clampPos(x,y,w,h){
 function request(kind,payload){
   return new Promise((resolve,reject)=>{
     const rid=++ST.rid;
-    ST.pending.set(rid,{resolve,reject,gen:ST.gen});
-    post(Object.assign({__madify_tr:true,kind,rid,gen:ST.gen},payload));
+    const timer=setTimeout(()=>{if(ST.pending.delete(rid))reject('timeout');},60000);
+    ST.pending.set(rid,{resolve,reject,gen:ST.gen,timer});
+    post(Object.assign({__madify_tr:true,kind,rid,gen:ST.gen,doc:DOC,session:kind==='batch'?ST.session:0},payload));
   });
 }
 function speak(text,lang){
@@ -476,7 +488,7 @@ function openQuick(text,rect,tl,autoFlip){
   if(!text)return;
   ensureUI();
   hideBtn();
-  const reqToken=++ST.rid;
+  const reqToken=++ST.quickToken;
   ST.card.replaceChildren();
   const body=document.createElement('div');
   body.className='body';
@@ -485,10 +497,8 @@ function openQuick(text,rect,tl,autoFlip){
   ST.card.append(renderCardHeader('AUTO → '+shortCode(tl),tl,null,null),body);
   ST.card.style.display='flex';
   placeCard(rect);
-  ST.pending.set(reqToken,{
-    gen:ST.gen,
-    resolve:msg=>{
-      if(ST.card.style.display==='none')return;
+  request('quick',{text,tl,auto:!!autoFlip}).then(msg=>{
+      if(reqToken!==ST.quickToken||ST.card.style.display==='none')return;
       ST.card.replaceChildren();
       const r=msg.res;
       const b=document.createElement('div');b.className='body';
@@ -512,18 +522,15 @@ function openQuick(text,rect,tl,autoFlip){
       const pair=shortCode(r.src)+' → '+shortCode(r.tl);
       ST.card.append(renderCardHeader(pair,r.tl,()=>speak(text,r.src),cp=>copyText(r.text,cp)),b);
       placeCard(rect);
-    },
-    reject:err=>{
-      if(ST.card.style.display==='none')return;
+    }).catch(err=>{
+      if(reqToken!==ST.quickToken||ST.card.style.display==='none')return;
       ST.card.replaceChildren();
       const b=document.createElement('div');b.className='body';
-      const e=document.createElement('div');e.className='err';e.textContent=CFG.fail;
+      const e=document.createElement('div');e.className='err';e.textContent=CFG.fail+(String(err).match(/^HTTP \d{3}$/)?' ('+err+')':'');
       b.appendChild(e);
       ST.card.append(renderCardHeader('! → '+shortCode(tl),tl,null,null),b);
       placeCard(rect);
-    }
   });
-  post({__madify_tr:true,kind:'quick',rid:reqToken,gen:ST.gen,text,tl,auto:!!autoFlip});
 }
 function isEditable(el){
   if(!el)return false;
@@ -637,9 +644,9 @@ async function runNodes(nodes,gen,tl,withTitle){
   sendState();
   showToast('… '+langLabel(tl),false,0);
   try{
-    for(let i=0;i<unique.length;i+=32){
+    for(let i=0;i<unique.length;i+=ST.batchSize){
       if(gen!==ST.gen||!ST.on)return;
-      const slice=unique.slice(i,i+32);
+      const slice=unique.slice(i,i+ST.batchSize);
       const msg=await request('batch',{tl,texts:slice});
       if(gen!==ST.gen||!ST.on)return;
       const items=msg.items||[];
@@ -657,42 +664,250 @@ async function runNodes(nodes,gen,tl,withTitle){
     }
     if(gen===ST.gen&&ST.inflight<=1)hideToast();
   }catch(err){
-    if(gen===ST.gen)showToast(CFG.fail,true,4000);
+    if(gen===ST.gen){if(ST.session)stopObserver();showToast(ST.session?'AI 翻译失败：'+String(err).slice(0,120):CFG.fail,true,5000);}
   }finally{
-    ST.inflight=Math.max(0,ST.inflight-1);
+    if(gen===ST.gen)ST.inflight=Math.max(0,ST.inflight-1);
     if(gen===ST.gen&&ST.inflight===0){ST.busy=false;sendState();}
   }
 }
-function translatePage(tl){
+
+// Build one translation per logical visible text block, without replacing any original DOM.
+const BI_BLOCK='p,h1,h2,h3,h4,h5,h6,li,dt,dd,figcaption,blockquote,td,th,caption';
+const BI_SKIP='script,style,noscript,textarea,input,select,option,button,code,pre,kbd,samp,var,svg,math,canvas,iframe,audio,video,nav,[role="button"],[role="menu"],[role="tab"],[role="menuitem"],[role="listbox"],[hidden],[aria-hidden="true"],'+SKIP_ATTR;
+const BI_FLOW=new Set(['block','flow-root','list-item','table-cell']);
+// Layout constraints are checked before issuing translation requests. Do not alter
+// host styles, force element heights, or add extra flex/grid children.
+function biHeight(el,cs,prop){
+  try{const v=el.computedStyleMap?.().get(prop);if(v)return String(v);}
+  catch(e){}
+  return el.style.getPropertyValue(prop)|| (prop==='max-height'?cs.maxHeight:'');
+}
+function biRisk(el,cs){
+  const d=cs.display||'';
+  const overflow=cs.overflowY||cs.overflow||'visible';
+  const scroll=/^(auto|scroll|overlay)$/.test(overflow);
+  const height=biHeight(el,cs,'height'),max=biHeight(el,cs,'max-height');
+  const clamp=cs.getPropertyValue('-webkit-line-clamp')||cs.getPropertyValue('line-clamp')||el.style.getPropertyValue('-webkit-line-clamp');
+  const fixedHeight=!!height&&!['auto','none','normal','fit-content','max-content','min-content'].includes(height);
+  const cap=!!max&&max!=='none'&&max!=='max-content'&&max!=='fit-content';
+  const bounded=(!scroll&&(fixedHeight||cap))||(/^(hidden|clip)$/.test(overflow)&&el.clientHeight>0&&el.scrollHeight>el.clientHeight+1);
+  return {hidden:d==='none'||cs.visibility==='hidden'||cs.visibility==='collapse'||cs.contentVisibility==='hidden',
+    unsafe:bounded||(/^[1-9]\d*$/.test(clamp)||clamp==='auto')||
+      /(^|\s)(size|strict|content)(\s|$)/.test(cs.contain||'')||
+      (!scroll&&['fixed','absolute','sticky'].includes(cs.position))};
+}
+function biPlacement(el,source,styles){
+  let anchor=el, own=styles(el), after=!BI_FLOW.has(own.display);
+  if(el.closest('a')){anchor=el.closest('a');after=true;}
+  // If a line-clamped/fixed-height source has its own safe flow parent,
+  // put its translation immediately after it; never add height within the clamp.
+  for(let a=el;a&&a!==document.body&&a!==document.documentElement;a=a.parentElement){
+    const cs=styles(a), risk=biRisk(a,cs);
+    if(risk.hidden)return null;
+    if(risk.unsafe){
+      // Only relocate a single logical block, not an entire multi-item card/toolbar.
+      if(a!==el&&a.textContent.replace(/\s+/g,' ').trim()!==source)return null;
+      if(['fixed','absolute','sticky'].includes(cs.position))return null;
+      anchor=a;after=true;
+    }
+  }
+  if(after){
+    const parent=anchor.parentElement;
+    if(!parent||!BI_FLOW.has(styles(parent).display)||['TD','TH','TR','CAPTION','LI','DT','DD'].includes(anchor.tagName))return null;
+  }
+  return {anchor,after};
+}
+function bilingualBlock(n){
+  const p=n.parentElement;
+  if(!p||p.closest(BI_SKIP)||!n.nodeValue)return null;
+  const known=p.closest(BI_BLOCK);
+  if(known)return known;
+  if(p.closest('a,header,footer,aside'))return null;
+  for(let e=p;e&&e!==document.body;e=e.parentElement){
+    // Avoid changing layout of flex/grid controls or broad page containers.
+    const d=getComputedStyle(e).display;
+    if(d==='block'||d==='flow-root'||d==='list-item'||d==='table-cell')return e;
+    if(d.includes('flex')||d.includes('grid')||d==='none')return null;
+  }
+  return null;
+}
+function bilingualGroups(){
+  const groups=new Map();
+  if(!document.body)return groups;
+  const walker=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);
+  let n;
+  while((n=walker.nextNode())){
+    const el=bilingualBlock(n);
+    if(!el)continue;
+    let group=groups.get(el);
+    if(!group){group=[];groups.set(el,group);}
+    group.push(n);
+  }
+  return groups;
+}
+function groupText(nodes){
+  return nodes.map(n=>n.nodeValue||'').join('').replace(/\s+/g,' ').trim();
+}
+function splitBilingual(text){
+  const chunks=[];let part='',size=0;
+  for(const ch of text){
+    const add=encodeURIComponent(ch).length;
+    if(part&&size+add>4200){chunks.push(part);part='';size=0;}
+    part+=ch;size+=add;
+  }
+  if(part)chunks.push(part);
+  return chunks;
+}
+function storeBilingual(key,value){
+  if(ST.bilingualCache.size>=2048&&!ST.bilingualCache.has(key)){
+    ST.bilingualCache.delete(ST.bilingualCache.keys().next().value);
+  }
+  ST.bilingualCache.set(key,value);
+}
+function removeBilingual(el){
+  const old=ST.bilingualCards.get(el);
+  if(old){old.card.remove();ST.bilingualCards.delete(el);}
+}
+function renderBilingual(item,tl,gen){
+  if(!ST.on||!ST.bilingual||gen!==ST.gen||!item.el.isConnected)return;
+  if(!item.nodes.every(n=>n.isConnected)||groupText(item.nodes)!==item.source){ST.bilingualRescan=true;return;}
+  const tr=item.parts.map(p=>ST.bilingualCache.get(tl+'\0'+p));
+  if(tr.some(t=>typeof t!=='string'))return;
+  const translated=tr.join('').trim();
+  if(!translated||translated===item.source)return;
+  removeBilingual(item.el);
+  const placement=biPlacement(item.el,item.source,e=>getComputedStyle(e));
+  if(!placement)return;
+  const card=document.createElement('span');
+  card.setAttribute('data-madify-bilingual','');
+  card.setAttribute('translate','no');
+  card.lang=tl;card.dir='auto';card.textContent=translated;
+  // Reset host span rules, transforms, clipping and inherited ellipsis; retain
+  // the site's font and text color. Inline important only affects our own node.
+  const styles={'all':'initial','display':'block','position':'static','box-sizing':'border-box','width':'auto','min-width':'0','max-width':'100%','height':'auto','max-height':'none','margin':'0.30em 0 0.25em','padding':'0 0 0 0.60em','border-inline-start':'2px solid currentColor','font-family':'inherit','font-size':'0.94em','line-height':'1.6','font-weight':'normal','color':'inherit','opacity':'0.90','white-space':'normal','overflow':'visible','overflow-wrap':'anywhere','word-break':'normal','text-align':'start','text-decoration':'none','text-overflow':'clip','-webkit-line-clamp':'unset','float':'none','transform':'none'};
+  for(const [k,v] of Object.entries(styles))card.style.setProperty(k,v,'important');
+  if(placement.after)placement.anchor.after(card);else placement.anchor.appendChild(card);
+  ST.bilingualCards.set(item.el,{card,source:item.source,tl});
+}
+async function runBilingual(gen,tl){
+  if(ST.bilingualRunning===gen){ST.bilingualRescan=true;return;}
+  ST.bilingualRunning=gen;
+  try{
+    do{
+      ST.bilingualRescan=false;
+      if(!ST.on||!ST.bilingual||gen!==ST.gen)return;
+      const groups=bilingualGroups();
+      for(const [el,old] of ST.bilingualCards){
+        if(!el.isConnected||!groups.has(el)||!old.card.isConnected)removeBilingual(el);
+      }
+      const priority=[],later=[];
+      const styleCache=new WeakMap();
+      const styles=e=>{let c=styleCache.get(e);if(!c){c=getComputedStyle(e);styleCache.set(e,c);}return c;};
+      for(const [el,nodes] of groups){
+        if(!el.getClientRects().length||getComputedStyle(el).visibility==='hidden'){removeBilingual(el);continue;}
+        const source=groupText(nodes);
+        if(!source||!/\p{L}/u.test(source))continue;
+        const old=ST.bilingualCards.get(el);
+        if(old&&old.source===source&&old.tl===tl&&old.card.isConnected)continue;
+        if(old)removeBilingual(el);
+        if(!biPlacement(el,source,styles))continue;
+        const rect=el.getBoundingClientRect(),item={el,nodes,source,parts:splitBilingual(source)};
+        (rect.bottom>=0&&rect.top<=(window.innerHeight||900)?priority:later).push(item);
+      }
+      const queue=priority.concat(later);
+      // Each wave has a bounded request size; visible paragraphs are translated first.
+      let waiting=new Map();
+      for(const item of queue){
+        if(gen!==ST.gen||!ST.on)return;
+        for(const part of item.parts){
+          const key=tl+'\0'+part;
+          if(ST.bilingualCache.has(key))continue;
+          if(!waiting.has(part))waiting.set(part,[]);
+          waiting.get(part).push(item);
+        }
+      }
+      for(const item of queue)if(item.parts.every(p=>ST.bilingualCache.has(tl+'\0'+p)))renderBilingual(item,tl,gen);
+      const unique=Array.from(waiting.keys());
+      if(unique.length){ST.busy=true;sendState();showToast('… '+langLabel(tl),false,0);}
+      const step=Math.min(24,ST.batchSize);
+      for(let i=0;i<unique.length;i+=step){
+        if(gen!==ST.gen||!ST.on)return;
+        const slice=unique.slice(i,i+step);
+        const msg=await request('batch',{tl,texts:slice});
+        if(gen!==ST.gen||!ST.on)return;
+        const ready=new Set();
+        for(let j=0;j<slice.length;j++){
+          if(typeof msg.items?.[j]!=='string')continue;
+          storeBilingual(tl+'\0'+slice[j],msg.items[j]);
+          for(const item of waiting.get(slice[j])||[])ready.add(item);
+        }
+        for(const item of ready)if(item.parts.every(p=>ST.bilingualCache.has(tl+'\0'+p)))renderBilingual(item,tl,gen);
+      }
+      if(gen===ST.gen){ST.busy=false;sendState();hideToast();}
+    }while(ST.bilingualRescan);
+  }catch(err){
+    if(gen===ST.gen){ST.busy=false;sendState();if(ST.session)stopObserver();showToast(ST.session?'AI 翻译失败：'+String(err).slice(0,120):CFG.fail,true,5000);}
+  }finally{
+    if(ST.bilingualRunning===gen)ST.bilingualRunning=0;
+  }
+}
+function startBilingualObserver(){
+  stopObserver();
+  if(!document.body)return;
+  const generated=n=>{
+    const e=n.nodeType===1?n:n.parentElement;
+    return !!(e&&(e.id==='__madify_tr_host__'||e.closest('[data-madify-bilingual],#__madify_tr_host__')));
+  };
+  ST.obs=new MutationObserver(muts=>{
+    if(!ST.on||!ST.bilingual)return;
+    const relevant=muts.some(m=>{
+      if(generated(m.target))return false;
+      if(m.type==='characterData')return true;
+      return [...m.addedNodes,...m.removedNodes].some(n=>!generated(n));
+    });
+    if(!relevant)return;
+    clearTimeout(ST.obsTimer);
+    ST.obsTimer=setTimeout(()=>{if(ST.on&&ST.bilingual)runBilingual(ST.gen,ST.tl);},500);
+  });
+  ST.obs.observe(document.body,{childList:true,subtree:true,characterData:true});
+}
+function translatePage(tl,bilingual,session,batchSize){
+  if(ST.on||ST.busy)restorePage();
+  if(ST.session!==Number(session||0)){ST.cache.clear();ST.bilingualCache.clear();}
+  ST.session=Number(session||0);ST.batchSize=Math.max(1,Math.min(32,Number(batchSize)||32));
+  ST.bilingual=!!bilingual;
   if(!document.body)return;
   ST.tl=tl||ST.tl;
   ST.on=true;
   ST.gen++;
   ST.inflight=0;
   sendState();
-  const nodes=collectNodes(document.body);
-  runNodes(nodes,ST.gen,ST.tl,true);
-  startObserver();
+  if(ST.bilingual){runBilingual(ST.gen,ST.tl);startBilingualObserver();}
+  else{const nodes=collectNodes(document.body);runNodes(nodes,ST.gen,ST.tl,true);startObserver();}
 }
 function restorePage(){
   ST.on=false;
   ST.busy=false;
+  ST.bilingual=false;
+  ST.bilingualRescan=false;
   ST.gen++;
   ST.inflight=0;
   stopObserver();
   hideToast();
+  hideQuick();
+  for(const el of ST.bilingualCards.keys())removeBilingual(el);
   for(const n of ST.nodes){
     if(n.isConnected&&ST.orig.has(n))n.nodeValue=ST.orig.get(n);
   }
-  ST.nodes.clear();
-  if(ST.origTitle!==null){document.title=ST.origTitle;}
-  for(const [rid,p] of ST.pending){if(p.gen!==ST.gen)ST.pending.delete(rid);}
+  ST.nodes.clear();ST.orig=new WeakMap();
+  if(ST.origTitle!==null){document.title=ST.origTitle;ST.origTitle=null;}
+  for(const [rid,p] of ST.pending){if(p.gen!==ST.gen){clearTimeout(p.timer);ST.pending.delete(rid);p.reject('cancelled');}}
   sendState();
 }
 window.chrome.webview.addEventListener('message',ev=>{
   const m=ev.data;
   if(!m||!m.__madify_tr)return;
-  if(m.cmd==='translate'){translatePage(m.tl);return;}
+  if(m.cmd==='translate'){translatePage(m.tl,m.bilingual,m.session,m.batchSize);return;}
   if(m.cmd==='restore'){restorePage();return;}
   if(m.cmd==='quick'){
     // The point is in screen pixels.
@@ -707,9 +922,10 @@ window.chrome.webview.addEventListener('message',ev=>{
     if(typeof m.dark==='boolean'){ST.dark=m.dark;applyTheme();}
     return;
   }
+  if(m.doc!==DOC)return;
   const p=ST.pending.get(m.rid);
   if(!p)return;
-  ST.pending.delete(m.rid);
+  ST.pending.delete(m.rid);clearTimeout(p.timer);
   if(m.err)p.reject(m.err);else p.resolve(m);
 });
 window.addEventListener('pageshow',e=>{if(e.persisted)sendState();});

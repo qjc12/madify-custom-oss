@@ -1,0 +1,14 @@
+const fs = require('node:fs');
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const src = name => fs.readFileSync(path.join(__dirname, '..','src',name),'utf8');
+const ui=src('ui.rs'), app=src('app.rs'), translate=src('translate.rs');
+const menu=ui.split('Modal::TranslateMenu => {')[1].split('Modal::MediaMenu => {')[0];
+assert(menu.includes('简体中文') && menu.includes('Ev::TrBilingual') && menu.includes('Ev::TrPage') && menu.includes('Ev::TrRestore'));
+assert(!/TARGETS|TrLang/.test(menu));
+assert(app.includes('v.translate_page("zh-CN", bilingual, session, size)'));
+assert(translate.includes('sl=auto&tl='));
+assert(app.includes('const MANAGED_CUSTOM_BUILD: bool = true;'));
+assert(app.includes('update::check(&api, &trusted)'));
+assert(menu.includes('Ev::TrEngine') && menu.includes('Ev::TrProvider'));
+console.log('PASS Chinese target, automatic source detection, managed upgrades, all translation mode actions retained');

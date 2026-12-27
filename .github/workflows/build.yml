@@ -1,45 +1,43 @@
-name: Build
-
-# Builds Madify in public from this repository and attests the result, so that anyone can check which commit a
-# download was built from:  gh attestation verify Madify-Setup.exe --repo madriztra/Madify-Source
-
+name: Validate custom build
 on:
   push:
-    tags: ['v*']
+    branches: [maintained, 'candidate/**']
+    tags: ['custom-*']
   workflow_dispatch:
-
 permissions:
   contents: read
-  id-token: write
-  attestations: write
-
 jobs:
   build:
     runs-on: windows-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install Rust
-        shell: pwsh
-        run: rustup default stable
-
-      - name: Test and build
+        with:
+          persist-credentials: false
+      - name: Translation regression
         shell: pwsh
         run: |
-          ./build.ps1 -Test
-          "Commit ``$env:GITHUB_SHA``", '' >> $env:GITHUB_STEP_SUMMARY
-          Get-ChildItem dist | ForEach-Object { "- ``$($_.Name)`` SHA-256 ``$((Get-FileHash $_ -Algorithm SHA256).Hash.ToLower())``" } >> $env:GITHUB_STEP_SUMMARY
-
-      - name: Attest
-        uses: actions/attest-build-provenance@v2
-        with:
-          subject-path: |
-            dist/Madify-Setup.exe
-            dist/Madify-Portable.zip
-            dist/Madify.exe
-
+          npm ci --prefix tests --ignore-scripts
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node tests/menu.cjs
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node tests/bilingual.cjs
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Test and compile portable release
+        shell: pwsh
+        run: |
+          rustup default stable
+          $env:RUSTFLAGS = "-C target-feature=+crt-static -C link-arg=/NODEFAULTLIB:libucrt.lib -C link-arg=/DEFAULTLIB:ucrt.lib --remap-path-prefix=$env:GITHUB_WORKSPACE=madify"
+          cargo test -p madify --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --release -p madify --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/madify.exe dist/Madify.exe
+          Copy-Item LICENSE,THIRD-PARTY.md dist
+          Get-FileHash dist/Madify.exe -Algorithm SHA256 | Format-List | Out-String | Set-Content dist/SHA256.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: madify
-          path: dist/*
+          name: madify-custom-portable
+          path: dist/
           if-no-files-found: error

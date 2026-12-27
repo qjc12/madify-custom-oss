@@ -137,6 +137,12 @@ pub fn http(method: &str, url: &str, headers: &str, body: &[u8]) -> Result<Vec<u
 }
 
 pub fn http_max(method: &str, url: &str, headers: &str, body: &[u8], max: usize) -> Result<Vec<u8>, String> {
+    http_inner(method, url, headers, body, max, false)
+}
+pub fn http_no_redirect(method: &str, url: &str, headers: &str, body: &[u8], max: usize) -> Result<Vec<u8>, String> {
+    http_inner(method, url, headers, body, max, true)
+}
+fn http_inner(method: &str, url: &str, headers: &str, body: &[u8], max: usize, no_redirect: bool) -> Result<Vec<u8>, String> {
     let (scheme, rest) = url.split_once("://").ok_or("alamat")?;
     let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
     let tls = scheme == "https";
@@ -156,6 +162,9 @@ pub fn http_max(method: &str, url: &str, headers: &str, body: &[u8], max: usize)
         ));
         if r.0.is_null() {
             return Err("koneksi".into());
+        }
+        if no_redirect {
+            WinHttpSetOption(Some(r.0), WINHTTP_OPTION_REDIRECT_POLICY, Some(&WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_ne_bytes())).map_err(e)?;
         }
         let h: Vec<u16> = headers.encode_utf16().collect();
         let data = (!body.is_empty()).then_some(body.as_ptr() as *const c_void);

@@ -286,9 +286,12 @@ pub enum Ev {
     TrReq(u64, String),
     TrMsg,
     TrPage,
+    TrBilingual,
     TrRestore,
     TrQuick,
-    TrLang(String),
+    TrEngine,
+    TrProvider(u8),
+    TrConfig(u8),
     /// A `.crx` file was chosen: read and install it.
     CrxPicked(PathBuf),
     /// The network delivered a video, a sound, or a playlist to this tab.
@@ -343,6 +346,7 @@ pub enum Modal {
     RowMenu(usize),
     ExtMenu,
     TranslateMenu,
+    TranslateEngine,
     MediaMenu,
     /// Right-click menu of one extension icon on the toolbar.
     ExtOne(usize),
@@ -446,7 +450,9 @@ struct Tab {
     /// Color group, 0 = no group, 1..=6 = color.
     group: u8,
     /// The page is showing a translation, or is still being translated.
+    tr_ai: Option<crate::ai_translate::Session>,
     translated: bool,
+    bilingual: bool,
     translating: bool,
     /// Ticks left until the memory left over from loading the page is cleaned up; 0 = none.
     tidy: u8,
@@ -1165,7 +1171,7 @@ impl App {
             icon: self.logo(host_of(url)),
             view: None, creating: false, shown: false, err: None, loading: false, back: false, fwd: false,
             audio: false, muted: false, downloads: 0, seen: Instant::now(), pip: false, burn: None, pinned: false, group: 0,
-            translated: false, translating: false, tidy: 0, zoom_due: false, tidied: None,
+            tr_ai: None, translated: false, bilingual: false, translating: false, tidy: 0, zoom_due: false, tidied: None,
         });
         self.tabs.len() - 1
     }
@@ -1334,6 +1340,13 @@ impl App {
     }
 
     fn upgrade(&mut self) {
+        // Keep upstream discovery enabled, but never let its stock installer overwrite the maintained build.
+        // Compatible upgrades are built and tested in the private maintenance repository.
+        const MANAGED_CUSTOM_BUILD: bool = true;
+        if MANAGED_CUSTOM_BUILD {
+            self.modals.push(Modal::Msg("已发现官方新版本。定制版正在通过维护仓库同步，合并并测试通过后再更新，以保留双语翻译功能。".into()));
+            return;
+        }
         let (Some(n), false) = (self.news.clone(), self.fetching) else { return };
         if self.dl_running() {
             self.modals.push(Modal::Msg(tr("Tunggu unduhan selesai dulu, lalu coba lagi.").into()));
@@ -1372,7 +1385,7 @@ impl App {
         let fail = |e: String| Modal::Msg(format!("{}\n\n{e}", tr("Pembaruan gagal. Coba lagi nanti.")));
         match m {
             update::Msg::News(n) => {
-                self.tell(trf("Madify {} sudah tersedia", &[&n.version]), tr("Klik untuk membuka Madify dan memperbarui.").into(), None);
+                self.tell(trf("Madify {} sudah tersedia", &[&n.version]), "官方版本已更新，定制版通过维护仓库合并发布。".into(), None);
                 self.news = Some(n);
             }
             update::Msg::Ready(setup) => {
@@ -1748,7 +1761,9 @@ impl App {
                         t.loading = false;
                         t.downloads = 0;
                         t.audio = false;
+                        t.tr_ai = None;
                         t.translated = false;
+                        t.bilingual = false;
                         t.translating = false;
                     }
                     self.page_full = false;
@@ -1800,6 +1815,7 @@ impl App {
             }
             Ev::Loading(id) => {
                 if let Some(i) = self.index(id) {
+                    self.tabs[i].tr_ai = None;
                     self.tabs[i].loading = true;
                     self.tabs[i].err = None;
                     self.tabs[i].pip = false;
@@ -2285,12 +2301,17 @@ impl App {
                 if v["kind"] == "state" {
                     if let Some(i) = self.index(id) {
                         self.tabs[i].translated = v["on"] == true;
+                        self.tabs[i].bilingual = v["bilingual"] == true;
                         self.tabs[i].translating = v["busy"] == true;
                     }
                 } else {
+                    let session = v["session"].as_u64().unwrap_or(0);
+                    let ai = if v["kind"] == "batch" && session != 0 {
+                        self.index(id).and_then(|i| self.tabs[i].tr_ai.as_mut()).and_then(|s| s.reserve(session, &v["texts"]))
+                    } else { None };
                     let (tx, hwnd) = (self.tr_tx.clone(), self.hwnd.0 as isize);
                     std::thread::spawn(move || {
-                        if let Some(reply) = crate::translate::handle_req(&raw) {
+                        if let Some(reply) = crate::translate::handle_req_engine(&raw, ai) {
                             let _ = tx.send((id, reply));
                             let _ = unsafe { PostMessageW(Some(HWND(hwnd as _)), WM_TRANSLATE, WPARAM(0), LPARAM(0)) };
                         }
@@ -2306,28 +2327,57 @@ impl App {
                 }
                 paint = false;
             }
-            Ev::TrPage => {
-                let t = &self.tabs[self.active];
+            Ev::TrPage | Ev::TrBilingual => {
+                let bilingual = matches!(ev, Ev::TrBilingual);
+                let pref = if self.private { crate::ai_translate::Preferences::default() } else { crate::ai_translate::Preferences::load(&self.dir) };
+                let ai = if pref.provider == 0 { None } else {
+                    match pref.config(pref.provider) {
+                        Ok(cfg) => Some(crate::ai_translate::Session::new(cfg)),
+                        Err(e) => { self.modals.push(Modal::Msg(e.into())); return; }
+                    }
+                };
+                let (session, size) = ai.as_ref().map(|s| (s.id,s.cfg.batch_size())).unwrap_or((0,32));
+                let t = &mut self.tabs[self.active];
                 match &t.view {
-                    Some(v) if t.page == Page::Web && t.url.starts_with("http") => v.translate_page(&self.set.tr_lang),
+                    Some(v) if t.page == Page::Web && t.url.starts_with("http") => {
+                        t.tr_ai = ai;
+                        v.translate_page("zh-CN", bilingual, session, size);
+                    }
                     _ => self.modals.push(Modal::Msg(tr("Buka halaman web dulu untuk memakai fitur ini.").into())),
                 }
             }
             Ev::TrRestore => {
+                self.cur().tr_ai = None;
                 if let Some(v) = self.cur().view.as_ref() {
                     v.translate_restore();
+                }
+            }
+            Ev::TrEngine => self.modals.push(Modal::TranslateEngine),
+            Ev::TrProvider(provider) => {
+                if !self.private && provider <= 3 {
+                    let mut pref = crate::ai_translate::Preferences::load(&self.dir);
+                    pref.provider = provider;
+                    if pref.save(&self.dir) {
+                        for t in &mut self.tabs {
+                            if t.tr_ai.take().is_some() {
+                                if let Some(v) = &t.view { v.translate_restore(); }
+                            }
+                        }
+                        self.modals.push(Modal::TranslateEngine);
+                    } else { self.modals.push(Modal::Msg("保存翻译引擎失败".into())); }
+                }
+            }
+            Ev::TrConfig(marker) => {
+                if !self.private {
+                    let pref = crate::ai_translate::Preferences::load(&self.dir);
+                    let value = match marker { ui::TR_ENDPOINT => pref.endpoint, ui::TR_MODEL => pref.model, _ => String::new() };
+                    self.open_name(marker, &value);
                 }
             }
             Ev::TrQuick => {
                 self.set.tr_quick = !self.set.tr_quick;
                 self.save_settings();
                 self.sync_translate_cfg();
-            }
-            Ev::TrLang(code) => {
-                self.set.tr_lang = code;
-                self.save_settings();
-                self.sync_translate_cfg();
-                self.handle(Ev::TrPage);
             }
             Ev::LoadCrx if !self.private => self.modals.push(Modal::LoadCrx),
             Ev::LoadCrx => {}
@@ -2587,7 +2637,9 @@ impl App {
             Ev::SyncDone => self.sync_done(),
             Ev::Dom(id) => {
                 if let Some(i) = self.index(id) {
+                    self.tabs[i].tr_ai = None;
                     self.tabs[i].translated = false;
+                    self.tabs[i].bilingual = false;
                     self.tabs[i].translating = false;
                 }
                 if let Some(v) = self.index(id).and_then(|i| self.tabs[i].view.as_ref()) {

@@ -1,6 +1,7 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 //! Madify: a light browser for Windows. The window, tabs, and all built-in pages are drawn directly by Rust;
 //! WebView2 only starts when a site is opened.
+mod ai_translate;
 mod app;
 mod blocker;
 mod crx;

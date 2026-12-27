@@ -410,6 +410,7 @@ Bar bookmark hanya di tab baru|Bookmarks bar only on new tab|Barra de marcadores
 Disembunyikan saat membuka situs|Hidden while you browse websites|Se oculta al navegar por sitios|浏览网站时隐藏|يُخفى أثناء تصفح المواقع|Tự động ẩn khi duyệt trang web|Скрыто при просмотре веб-сайтов
 Tab vertikal ringkas|Compact vertical tabs|Pestañas verticales compactas|紧凑垂直标签页|علامات تبويب عمودية مدمجة|Tab dọc thu gọn|Компактные вертикальные вкладки
 Hanya ikon, melebar saat disentuh kursor|Icons only, expands when you hover over it|Solo iconos, se amplía al pasar el cursor|仅显示图标，悬停时展开|أيقونات فقط، تتوسع عند مرور المؤشر|Chỉ hiện biểu tượng, tự mở rộng khi di chuột vào|Только значки, раскрываются при наведении
+Terjemahan dwibahasa|Bilingual translation|Traducción bilingüe|双语对照翻译|ترجمة ثنائية اللغة|Dịch song ngữ|Двуязычный перевод
 Terjemahkan halaman|Translate page|Traducir página|翻译页面|ترجمة الصفحة|Dịch trang|Перевести страницу
 Tampilkan halaman asli|Show original|Mostrar original|显示原文|إظهار النص الأصلي|Hiển thị bản gốc|Показать оригинал
 Terjemahan cepat saat memilih teks|Quick translate on selection|Traducción rápida al seleccionar|划词快速翻译|ترجمة سريعة عند تحديد النص|Dịch nhanh khi bôi đen văn bản|Быстрый перевод выделенного текста

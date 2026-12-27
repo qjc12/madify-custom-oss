@@ -7,3 +7,5 @@
 /server/.wrangler
 /server/.dev.vars
 /server/node_modules
+
+/tests/node_modules
