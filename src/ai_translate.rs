@@ -289,6 +289,14 @@ mod tests {
         assert_eq!(reply["doc"],"local-test");
         server.join().unwrap();
     }
+    #[test] fn local_pdf_connection_failure_is_explicit() {
+        let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url=format!("http://{}/v1/chat/completions",listener.local_addr().unwrap());
+        drop(listener);
+        let cfg=Config{provider:LOCAL_PROVIDER,endpoint:url,model:"Hy-MT3-1.8B".into(),key:String::new()};
+        let err=crate::translate::translate_pdf_selection("Recrystallization",Some(&cfg)).unwrap_err();
+        assert!(err.contains("本地翻译连接失败"));
+    }
     #[test] fn session_requires_native_id_and_respects_size() {
         let cfg = Config{provider:2, endpoint:HUNYUAN.into(),model:"test".into(),key:"dummy".into()};
         let mut session=Session::new(cfg);

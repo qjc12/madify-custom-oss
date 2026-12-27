@@ -131,7 +131,7 @@ pub enum Ev {
     Search(u64, String),
     /// Translate the text selected on the page; the answer shows at this point of the page.
     TrText(u64, String, POINT),
-    TrPdf(u64, String),
+    TrPdf(u64, String, POINT),
     PdfCopy(String),
     /// An input method is about to take back typed letters.
     UrlRetype,
@@ -349,7 +349,7 @@ pub enum Modal {
     ExtMenu,
     TranslateMenu,
     TranslateEngine,
-    PdfResult(String, String),
+    PdfResult(String, String, POINT),
     MediaMenu,
     /// Right-click menu of one extension icon on the toolbar.
     ExtOne(usize),
@@ -691,7 +691,7 @@ pub struct App {
     tr_tx: std::sync::mpsc::Sender<(u64, String)>,
     tr_rx: std::sync::mpsc::Receiver<(u64, String)>,
     pdf_busy: bool,
-    pdf_pending: Option<(u64, String, String)>,
+    pdf_pending: Option<(u64, String, String, POINT)>,
     media_tx: std::sync::mpsc::Sender<MediaReply>,
     media_rx: std::sync::mpsc::Receiver<MediaReply>,
 }
@@ -1920,7 +1920,7 @@ impl App {
                     v.translate_text(&t, at);
                 }
             }
-            Ev::TrPdf(id, text) => {
+            Ev::TrPdf(id, text, at) => {
                 if self.tabs[self.active].id != id || self.tabs[self.active].page != Page::Web {return;}
                 if self.pdf_busy {self.modals.push(Modal::Msg("正在翻译另一段 PDF 文字，请稍后再试".into()));return;}
                 if text.chars().count()>crate::translate::QUICK_MAX_CHARS {
@@ -1932,7 +1932,7 @@ impl App {
                     Ok(c)=>Some(c),Err(e)=>{self.modals.push(Modal::Msg(e.into()));return;}
                 }};
                 let tab=&mut self.tabs[self.active];
-                self.pdf_pending=Some((id,tab.url.clone(),label));
+                self.pdf_pending=Some((id,tab.url.clone(),label,at));
                 self.pdf_busy=true;tab.translating=true;
                 let (tx,hwnd)=(self.tr_tx.clone(),self.hwnd.0 as isize);
                 std::thread::spawn(move||{
@@ -2368,11 +2368,11 @@ impl App {
                             if v["pdfNative"]==true {
                                 self.pdf_busy=false; native=true;
                                 let pending=self.pdf_pending.take();
-                                if let Some((pid,url,label))=pending {
+                                if let Some((pid,url,label,at))=pending {
                                     if let Some(i)=self.index(pid).filter(|i|self.tabs[*i].url==url) {
                                         self.tabs[i].translating=false;
                                         if i==self.active && pid==id {
-                                            if let Some(t)=v["text"].as_str(){self.modals.push(Modal::PdfResult(label,t.into()));}
+                                            if let Some(t)=v["text"].as_str(){self.modals.push(Modal::PdfResult(label,t.into(),at));}
                                             else{self.modals.push(Modal::Msg(v["err"].as_str().unwrap_or("PDF 翻译失败").into()));}
                                         }
                                     }
@@ -2410,7 +2410,7 @@ impl App {
                 }
             }
             Ev::TrRestore => {
-                if self.pdf_pending.as_ref().is_some_and(|(id,_,_)|*id==self.tabs[self.active].id) {
+                if self.pdf_pending.as_ref().is_some_and(|(id,_,_,_)|*id==self.tabs[self.active].id) {
                     self.pdf_pending=None;
                     self.tabs[self.active].translating=false;
                 }

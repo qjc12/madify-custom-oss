@@ -2834,7 +2834,7 @@ impl App {
                     let name = self.ext_items().into_iter().find(|e| e.0 == id).map(|e| e.1).unwrap_or_default();
                     self.open_ask(trf("Hapus {}? Pengaturan ekstensi ini ikut terhapus.", &[&name]), "Hapus", Some(Ev::Ext(ExtEv::Remove(id))), true)
                 }
-                Modal::PdfResult(engine,text) => self.open_pdf_result(engine,text),
+                Modal::PdfResult(engine,text,at) => self.open_pdf_result(engine,text,at),
                 Modal::Msg(t) => self.open_ask(t, "Oke", None, false),
                 Modal::ConfirmClose(id) => {
                     self.open_ask("Tab ini masih mengunduh berkas. Tutup dan batalkan unduhannya?".into(), "Tutup tab", Some(Ev::ForceClose(id)), true)
@@ -2869,7 +2869,7 @@ impl App {
             // The built-in PDF reader is a protected WebView2 document; use native selection
             // text and a host dialog instead of injecting JavaScript into the reader.
             if (pdf || crate::translate::is_pdf_url(&self.tabs[self.active].url)) && text.chars().any(char::is_alphabetic) {
-                v.push(row("\u{F2B7}", "翻译所选文字".into(), "", Some(Ev::TrPdf(id,text.to_string()))));
+                v.push(row("\u{F2B7}", "翻译所选文字".into(), "", Some(Ev::TrPdf(id,text.to_string(),at))));
             } else if self.tabs[self.active].url.starts_with("http") && text.chars().any(char::is_alphabetic) {
                 // A longer text is cut off, and the dots show it.
                 let max = crate::translate::QUICK_MAX_CHARS;
@@ -3113,16 +3113,26 @@ impl App {
         let _ = unsafe { SetFocus(Some(edit)) };
     }
 
-    fn open_pdf_result(&mut self, engine:String, text:String) {
-        let (w,h)=(self.s(560),self.s(310));
-        let mut r=RECT::default();
-        let _=unsafe{GetWindowRect(self.hwnd,&mut r)};
-        let p=POINT{x:(r.left+r.right-w)/2,y:(r.top+r.bottom-h)/2};
+    fn open_pdf_result(&mut self, engine:String, text:String, at:POINT) {
+        let w=self.s(if text.chars().count()<100 {420}else{540});
+        let natural=unsafe{
+            let dc=GetDC(Some(self.hwnd));
+            let h=Canvas::measure(dc).para_height(&text,w-self.s(58),&self.fonts.ui);
+            ReleaseDC(Some(self.hwnd),dc);h+self.s(20)
+        };
+        let body=natural.clamp(self.s(50),self.s(230));
+        let h=self.s(126)+body;
+        let mut mi=MONITORINFO{cbSize:size_of::<MONITORINFO>() as u32,..Default::default()};
+        let _=unsafe{GetMonitorInfoW(MonitorFromPoint(at,MONITOR_DEFAULTTONEAREST),&mut mi)};
+        let r=mi.rcWork;
+        let x=if at.x+w+self.s(8)<=r.right {at.x+self.s(8)}else{at.x-w-self.s(8)};
+        let y=if at.y+h+self.s(20)<=r.bottom {at.y+self.s(20)}else{at.y-h-self.s(10)};
+        let p=POINT{x:x.clamp(r.left,(r.right-w).max(r.left)),y:y.clamp(r.top,(r.bottom-h).max(r.top))};
         let inst=HINSTANCE(unsafe{GetWindowLongPtrW(self.menu,GWLP_HINSTANCE)} as *mut _);
         let edit=unsafe{
             CreateWindowExW(WINDOW_EX_STYLE(0),w!("EDIT"),None,
-                WS_CHILD|WS_VISIBLE|WS_VSCROLL|WINDOW_STYLE((ES_MULTILINE|ES_AUTOVSCROLL|ES_READONLY) as u32),
-                self.s(20),self.s(62),w-self.s(40),h-self.s(132),
+                WS_CHILD|WS_VISIBLE|if natural>body{WS_VSCROLL}else{WINDOW_STYLE(0)}|WINDOW_STYLE((ES_MULTILINE|ES_AUTOVSCROLL|ES_READONLY) as u32),
+                self.s(20),self.s(62),w-self.s(40),body,
                 Some(self.menu),None,Some(inst),None).unwrap_or_default()
         };
         let value=HSTRING::from(text.replace('\n',"\r\n"));
