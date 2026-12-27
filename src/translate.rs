@@ -64,12 +64,17 @@ fn pdf_parts(text: &str, limit: usize) -> Vec<String> {
 }
 /// Native PDF selection route. Only a host context-menu action may invoke it.
 /// The selected provider is used for every part; never fall back to a different service.
+#[cfg(test)]
 pub fn translate_pdf_selection(text: &str, cfg: Option<&crate::ai_translate::Config>) -> Result<String,String> {
+    translate_pdf_selection_until(text,cfg,None)
+}
+pub fn translate_pdf_selection_until(text: &str,cfg:Option<&crate::ai_translate::Config>,stop:Option<&std::sync::atomic::AtomicBool>) -> Result<String,String> {
     if text.trim().is_empty() {return Err("请先选中 PDF 中可复制的文字".into());}
     if text.chars().count()>QUICK_MAX_CHARS {return Err("选区过长，请分段选择（每次最多 4000 字符）".into());}
     let parts=pdf_parts(text,1500);
     let mut translated=Vec::new();
     for part in parts {
+        if stop.is_some_and(|s|s.load(Ordering::Acquire)){return Err("已取消翻译".into());}
         let result=match cfg {
             Some(c) if c.is_local() => {
                 let target=if crate::ai_translate::local_source_hint(text)=="zh-CN" {"en"}else{"zh-CN"};

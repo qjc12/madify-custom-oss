@@ -1125,6 +1125,7 @@ impl App {
         self.scroll = self.scroll * self.dpi / old.max(1); // the same rows stay in view
         self.fonts = Fonts::new(self.dpi);
         self.set_edit_font();
+        if let Some(p)=&self.pdf_panel{unsafe{let _=SendMessageW(p.edit,WM_SETFONT,Some(WPARAM(self.fonts.title.0.0 as usize)),Some(LPARAM(1)));}}
     }
 
     /// Give the page in tab `i` the zoom chosen earlier for its site.
@@ -1967,12 +1968,13 @@ impl App {
                 let cfg=if pref.provider==0 {None}else{match pref.config(pref.provider){
                     Ok(c)=>Some(c),Err(e)=>{self.modals.push(Modal::Msg(e.into()));return;}
                 }};
+                let stop=self.pdf_panel.as_ref().filter(|p|p.id==id).map(|p|p.stop.clone());
                 let tab=&mut self.tabs[self.active];
                 self.pdf_pending=Some((id,tab.url.clone(),label,at,text.clone(),side));
                 self.pdf_busy=true;tab.translating=true;
                 let (tx,hwnd)=(self.tr_tx.clone(),self.hwnd.0 as isize);
                 std::thread::spawn(move||{
-                    let result=crate::translate::translate_pdf_selection(&text,cfg.as_ref());
+                    let result=crate::translate::translate_pdf_selection_until(&text,cfg.as_ref(),stop.as_deref());
                     let answer=match result {
                         Ok(text)=>serde_json::json!({"pdfNative":true,"text":text}),
                         Err(e)=>serde_json::json!({"pdfNative":true,"err":e}),
@@ -3331,12 +3333,12 @@ impl App {
             WS_CHILD|WS_VSCROLL|WINDOW_STYLE((ES_MULTILINE|ES_AUTOVSCROLL|ES_READONLY) as u32),
             0,0,1,1,Some(self.hwnd),None,Some(inst),None).unwrap_or_default()};
         if edit.0.is_null(){self.modals.push(Modal::Msg("无法创建 PDF 翻译栏".into()));return;}
-        unsafe{let _=SendMessageW(edit,WM_SETFONT,Some(WPARAM(self.fonts.ui.0.0 as usize)),Some(LPARAM(1)));}
+        unsafe{let _=SendMessageW(edit,WM_SETFONT,Some(WPARAM(self.fonts.title.0.0 as usize)),Some(LPARAM(1)));}
         static WATCH:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
         let watch=WATCH.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
         let stop=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.pdf_panel=Some(PdfPanel{id,url,edit,watch,stop:stop.clone(),last:String::new(),queued:None,result:String::new()});
-        self.set_pdf_panel_text("在左侧 PDF 中划选单词或句子，松开鼠标即可自动翻译。\r\n\r\n仅使用 Hy-MT3 本地服务，无云端回退。",false);
+        self.set_pdf_panel_text("划选左侧原文，松开鼠标即可翻译。\n\n拖动中间分隔线调节宽度。\n\n扫描件需有可选文本层。仅使用本地 Hy-MT3，不回退云端。",false);
         crate::pdf_watch::start(self.hwnd.0 as isize,id,watch,stop,self.tr_tx.clone());
     }
     fn close_pdf_panel(&mut self){
@@ -3363,7 +3365,7 @@ impl App {
         // Widened side tabs push the page aside instead of narrowing it, so its content is not laid out again.
         let wide = self.side_grows() && self.side_open && side > 0;
         let left = if wide { self.s(224) } else { side };
-        if self.pdf_panel.as_ref().is_some_and(|p|p.id!=self.tabs[self.active].id || p.url!=self.tabs[self.active].url || self.tabs[self.active].page!=Page::Web || self.page_full){
+        if self.pdf_panel.as_ref().is_some_and(|p|p.id!=self.tabs[self.active].id || p.url!=self.tabs[self.active].url || self.tabs[self.active].page!=Page::Web || self.page_full || (!self.minimized && r.right-left<self.s(560))){
             self.close_pdf_panel();
         }
         let pdf_w=self.pdf_width(r.right,left);
@@ -3862,6 +3864,7 @@ impl App {
 
     fn mouse_move(&mut self, x: i32, y: i32, left: bool) -> bool {
         if left && self.pressed==Some(Hit::PdfSplit){
+            unsafe{if let Ok(c)=LoadCursorW(None,IDC_SIZEWE){SetCursor(Some(c));}}
             let old=self.pdf_panel_width;
             self.pdf_panel_width=((self.client_w()-x)*96/self.dpi.max(1)).clamp(240,1200);
             return old!=self.pdf_panel_width;

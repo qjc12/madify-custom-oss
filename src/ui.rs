@@ -693,10 +693,11 @@ impl App {
             c.fill(&rect(0,0,s(7),(r.bottom-top).max(1)),lerp(k.bar,k.text,0.12));
             c.text("PDF 分栏翻译",&rect(s(16),s(8),pdf_w-s(104),s(28)),&self.fonts.title,k.text,LEFT);
             c.text("Hy-MT3 本地 · 划选即译",&rect(s(16),s(39),pdf_w-s(30),s(18)),&self.fonts.small,k.dim,LEFT);
-            c.text("复制",&rect(pdf_w-s(82),s(8),s(38),s(28)),&self.fonts.small,k.text,CENTER);
+            let ready=self.pdf_panel.as_ref().is_some_and(|p|!p.result.is_empty());
+            c.text("复制",&rect(pdf_w-s(82),s(8),s(38),s(28)),&self.fonts.small,if ready{k.text}else{k.dim},CENTER);
             c.text("\u{E711}",&rect(pdf_w-s(39),s(8),s(28),s(28)),&self.fonts.icon,k.text,CENTER);
             self.hits.push((rect(x,top,s(8),r.bottom-top),Hit::PdfSplit));
-            self.hits.push((rect(x+pdf_w-s(82),top+s(8),s(38),s(28)),Hit::PdfCopy));
+            if ready{self.hits.push((rect(x+pdf_w-s(82),top+s(8),s(38),s(28)),Hit::PdfCopy));}
             self.hits.push((rect(x+pdf_w-s(39),top+s(8),s(28),s(28)),Hit::PdfClose));
             p.copy_to(dc,x,top);
         }
