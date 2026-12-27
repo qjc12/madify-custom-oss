@@ -2308,6 +2308,14 @@ impl App {
                     let session = v["session"].as_u64().unwrap_or(0);
                     let ai = if v["kind"] == "batch" && session != 0 {
                         self.index(id).and_then(|i| self.tabs[i].tr_ai.as_mut()).and_then(|s| s.reserve(session, &v["texts"]))
+                    } else if v["kind"] == "quick" && !self.private {
+                        // The selected local engine is the only AI provider used for quick selections.
+                        // A hidden tab may not wake the local model. Do not silently fall back to Google.
+                        let pref = crate::ai_translate::Preferences::load(&self.dir);
+                        if pref.provider == crate::ai_translate::LOCAL_PROVIDER {
+                            if self.index(id) != Some(self.active) || self.tabs[self.active].page != Page::Web { return; }
+                            pref.config(pref.provider).ok()
+                        } else { None }
                     } else { None };
                     let (tx, hwnd) = (self.tr_tx.clone(), self.hwnd.0 as isize);
                     std::thread::spawn(move || {
@@ -2354,7 +2362,7 @@ impl App {
             }
             Ev::TrEngine => self.modals.push(Modal::TranslateEngine),
             Ev::TrProvider(provider) => {
-                if !self.private && provider <= 3 {
+                if !self.private && (provider as usize) < crate::ai_translate::LABELS.len() {
                     let mut pref = crate::ai_translate::Preferences::load(&self.dir);
                     pref.provider = provider;
                     if pref.save(&self.dir) {

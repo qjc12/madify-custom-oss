@@ -2751,13 +2751,19 @@ impl App {
                 Modal::TranslateEngine => {
                     let pref = crate::ai_translate::Preferences::load(&self.dir);
                     let row = |glyph, text: &str, on, ev| Item { look: Look::Row, glyph, text: text.into(), key: String::new(), on, ev };
-                    let mut v = vec![row("", "网页翻译引擎（划词仍用 Google）", false, None)];
+                    let mut v = vec![row("", "翻译引擎", false, None)];
                     for (idx,label) in crate::ai_translate::LABELS.iter().enumerate() {
                         let name = if pref.ready(idx as u8) { label.to_string() } else { format!("{label} · 未配置") };
                         v.push(row("", &name, pref.provider == idx as u8, Some(Ev::TrProvider(idx as u8))));
                     }
                     v.push(sep());
-                    v.push(row("", "AI 会发送待翻译网页文字至所选服务",false,None));
+                    if pref.provider == crate::ai_translate::LOCAL_PROVIDER {
+                        v.push(row("", "本地 127.0.0.1:8089 · 无需 Key", false, None));
+                        v.push(row("", "划词 / 网页均使用本地模型",false,None));
+                        v.push(row("", "请先启动 Hy-MT3 本地翻译",false,None));
+                    } else {
+                        v.push(row("", "网页发送至所选服务，划词用 Google",false,None));
+                    }
                     if (1..=3).contains(&pref.provider) {
                         v.push(row("\u{E192}", "设置 / 清除 API Key",false,Some(Ev::TrConfig(TR_KEY_GLM + pref.provider - 1))));
                     }

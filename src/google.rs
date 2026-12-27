@@ -137,12 +137,20 @@ pub fn http(method: &str, url: &str, headers: &str, body: &[u8]) -> Result<Vec<u
 }
 
 pub fn http_max(method: &str, url: &str, headers: &str, body: &[u8], max: usize) -> Result<Vec<u8>, String> {
-    http_inner(method, url, headers, body, max, false)
+    http_inner(method, url, headers, body, max, false, false)
 }
 pub fn http_no_redirect(method: &str, url: &str, headers: &str, body: &[u8], max: usize) -> Result<Vec<u8>, String> {
-    http_inner(method, url, headers, body, max, true)
+    http_inner(method, url, headers, body, max, true, false)
 }
-fn http_inner(method: &str, url: &str, headers: &str, body: &[u8], max: usize, no_redirect: bool) -> Result<Vec<u8>, String> {
+/// Local translation only: literal loopback, direct connection, no credentials or redirect.
+pub(crate) fn http_local_translation(url: &str, body: &[u8]) -> Result<Vec<u8>, String> {
+    let port = url.strip_prefix("http://127.0.0.1:").and_then(|s| s.strip_suffix("/v1/chat/completions"))
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse::<u16>().ok()).filter(|p| *p != 0);
+    if port.is_none() { return Err("invalid loopback endpoint".into()); }
+    http_inner("POST", url, "Content-Type: application/json; charset=utf-8", body, 1_000_000, true, true)
+}
+fn http_inner(method: &str, url: &str, headers: &str, body: &[u8], max: usize, no_redirect: bool, local: bool) -> Result<Vec<u8>, String> {
     let (scheme, rest) = url.split_once("://").ok_or("alamat")?;
     let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
     let tls = scheme == "https";
@@ -152,8 +160,9 @@ fn http_inner(method: &str, url: &str, headers: &str, body: &[u8], max: usize, n
     };
     let e = |e: windows::core::Error| e.to_string();
     unsafe {
-        let s = H(WinHttpOpen(w!("Madify"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0));
-        let _ = WinHttpSetTimeouts(s.0, 10_000, 10_000, 15_000, 15_000);
+        let access = if local { WINHTTP_ACCESS_TYPE_NO_PROXY } else { WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY };
+        let s = H(WinHttpOpen(w!("Madify"), access, PCWSTR::null(), PCWSTR::null(), 0));
+        let _ = if local { WinHttpSetTimeouts(s.0, 1_500, 1_500, 5_000, 50_000) } else { WinHttpSetTimeouts(s.0, 10_000, 10_000, 15_000, 15_000) };
         let c = H(WinHttpConnect(s.0, &HSTRING::from(host), port, 0));
         let flags = if tls { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) };
         let r = H(WinHttpOpenRequest(

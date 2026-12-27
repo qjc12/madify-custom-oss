@@ -298,7 +298,16 @@ pub fn handle_req_engine(raw: &str, ai: Option<crate::ai_translate::Config>) -> 
         "quick" => {
             let text = v.get("text").and_then(Value::as_str).unwrap_or("");
             let auto_flip = v.get("auto").and_then(Value::as_bool).unwrap_or(true);
-            match translate_quick(text, tl, auto_flip) {
+            let quick = if let Some(cfg) = ai.as_ref().filter(|c| c.is_local()) {
+                let src = crate::ai_translate::local_source_hint(text);
+                let target=valid_target(tl);
+                let target=if auto_flip && src=="zh-CN" && target=="zh-CN" { "en" } else { target };
+                let selected:String=text.trim().chars().take(1200).collect();
+                crate::ai_translate::translate_local(cfg,&selected,target).map(|text| QuickRes{
+                    text, src:src.into(), tl:target.into(), phonetic:String::new(), dict:Vec::new()
+                })
+            } else { translate_quick(text, tl, auto_flip) };
+            match quick {
                 Ok(res) => json!({ "__madify_tr": true, "kind": "quick", "rid": rid, "gen": gen, "res": res }),
                 Err(e) => json!({ "__madify_tr": true, "kind": "quick", "rid": rid, "gen": gen, "err": e }),
             }
@@ -526,7 +535,7 @@ function openQuick(text,rect,tl,autoFlip){
       if(reqToken!==ST.quickToken||ST.card.style.display==='none')return;
       ST.card.replaceChildren();
       const b=document.createElement('div');b.className='body';
-      const e=document.createElement('div');e.className='err';e.textContent=CFG.fail+(String(err).match(/^HTTP \d{3}$/)?' ('+err+')':'');
+      const e=document.createElement('div');e.className='err';e.textContent=String(err).startsWith('本地翻译')?String(err).slice(0,130):CFG.fail+(String(err).match(/^HTTP \d{3}$/)?' ('+err+')':'');
       b.appendChild(e);
       ST.card.append(renderCardHeader('! → '+shortCode(tl),tl,null,null),b);
       placeCard(rect);
@@ -752,7 +761,7 @@ function splitBilingual(text){
   const chunks=[];let part='',size=0;
   for(const ch of text){
     const add=encodeURIComponent(ch).length;
-    if(part&&size+add>4200){chunks.push(part);part='';size=0;}
+    if(part&&size+add>(ST.batchSize===1?1800:4200)){chunks.push(part);part='';size=0;}
     part+=ch;size+=add;
   }
   if(part)chunks.push(part);
