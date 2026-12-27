@@ -132,6 +132,8 @@ pub enum Ev {
     /// Translate the text selected on the page; the answer shows at this point of the page.
     TrText(u64, String, POINT),
     TrPdf(u64, String, POINT),
+    TogglePdfPanel(u64),
+    PdfPanelCopy,
     PdfCopy(String),
     /// An input method is about to take back typed letters.
     UrlRetype,
@@ -381,6 +383,7 @@ pub const SEEK_ID: i32 = 2;
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Hit {
     Tab(u64), TabClose(u64), TabAudio(u64), NewTab, Side, Back, Forward, Reload, Home, Star, Reader, Translate, Media, Menu, Omni, Tool(u8),
+    PdfSplit, PdfClose, PdfCopy,
     Mark(usize), Folder(usize), MoreMarks(usize), Wall, Row(usize), RowDel(usize), ClearHistory, AddMark, Seek, SeekClear, Bar,
     Close, Max, Min, Meter, Burn, Shield, Nav(usize), Set(u8, u8), Group(u8),
     Downloads, PickDns, Upgrade, NoNews, Dl(usize, u8), Ext(usize, u8), Intro(u8), Login, Logout,
@@ -691,9 +694,20 @@ pub struct App {
     tr_tx: std::sync::mpsc::Sender<(u64, String)>,
     tr_rx: std::sync::mpsc::Receiver<(u64, String)>,
     pdf_busy: bool,
-    pdf_pending: Option<(u64, String, String, POINT)>,
+    pdf_pending: Option<(u64, String, String, POINT, String, bool)>,
+    pdf_panel: Option<PdfPanel>,
+    pdf_panel_width: i32,
     media_tx: std::sync::mpsc::Sender<MediaReply>,
     media_rx: std::sync::mpsc::Receiver<MediaReply>,
+}
+
+struct PdfPanel {
+    id:u64, url:String, edit:HWND, watch:u64,
+    stop:std::sync::Arc<std::sync::atomic::AtomicBool>,
+    last:String, queued:Option<String>, result:String,
+}
+impl Drop for PdfPanel {
+    fn drop(&mut self){self.stop.store(true,std::sync::atomic::Ordering::Release);}
 }
 
 pub fn post(ev: Ev) {
@@ -880,6 +894,8 @@ impl App {
             tr_rx,
             pdf_busy: false,
             pdf_pending: None,
+            pdf_panel: None,
+            pdf_panel_width: 420,
             media_tx,
             media_rx,
         };
@@ -1920,19 +1936,39 @@ impl App {
                     v.translate_text(&t, at);
                 }
             }
+            Ev::TogglePdfPanel(id) => {
+                if self.pdf_panel.as_ref().is_some_and(|p|p.id==id){self.close_pdf_panel();}
+                else if self.tabs[self.active].id==id && self.tabs[self.active].page==Page::Web {self.open_pdf_panel();}
+            }
+            Ev::PdfPanelCopy => {
+                if let Some(p)=&self.pdf_panel{if !p.result.is_empty(){let _=crate::set_clip(self.hwnd,&p.result);}}
+            }
             Ev::TrPdf(id, text, at) => {
                 if self.tabs[self.active].id != id || self.tabs[self.active].page != Page::Web {return;}
-                if self.pdf_busy {self.modals.push(Modal::Msg("正在翻译另一段 PDF 文字，请稍后再试".into()));return;}
-                if text.chars().count()>crate::translate::QUICK_MAX_CHARS {
-                    self.modals.push(Modal::Msg("选区过长，请分段选择（每次最多 4000 字符）".into()));return;
+                let side=self.pdf_panel.as_ref().is_some_and(|p|p.id==id);
+                if side {
+                    if let Some(p)=&mut self.pdf_panel{p.last=text.clone();p.result.clear();}
+                    self.set_pdf_panel_text("正在翻译选区…",false);
                 }
-                let pref=if self.private {crate::ai_translate::Preferences::default()} else {crate::ai_translate::Preferences::load(&self.dir)};
+                if self.pdf_busy {
+                    if side {if let Some(p)=&mut self.pdf_panel{p.queued=Some(text);}}
+                    else{self.modals.push(Modal::Msg("正在翻译另一段 PDF 文字，请稍后再试".into()));}
+                    return;
+                }
+                if text.chars().count()>crate::translate::QUICK_MAX_CHARS {
+                    if side{self.set_pdf_panel_text("选区过长，请分段选择（每次最多 4000 字符）",false);}
+                    else{self.modals.push(Modal::Msg("选区过长，请分段选择（每次最多 4000 字符）".into()));}
+                    return;
+                }
+                let mut pref=if self.private {crate::ai_translate::Preferences::default()} else {crate::ai_translate::Preferences::load(&self.dir)};
+                // Live selections always use the explicitly labelled local engine, never cloud.
+                if side{pref.provider=crate::ai_translate::LOCAL_PROVIDER;}
                 let label=crate::ai_translate::LABELS[pref.provider as usize].to_string();
                 let cfg=if pref.provider==0 {None}else{match pref.config(pref.provider){
                     Ok(c)=>Some(c),Err(e)=>{self.modals.push(Modal::Msg(e.into()));return;}
                 }};
                 let tab=&mut self.tabs[self.active];
-                self.pdf_pending=Some((id,tab.url.clone(),label,at));
+                self.pdf_pending=Some((id,tab.url.clone(),label,at,text.clone(),side));
                 self.pdf_busy=true;tab.translating=true;
                 let (tx,hwnd)=(self.tr_tx.clone(),self.hwnd.0 as isize);
                 std::thread::spawn(move||{
@@ -2363,19 +2399,40 @@ impl App {
             Ev::TrMsg => {
                 let mut native=false;
                 while let Ok((id, reply)) = self.tr_rx.try_recv() {
+                    if reply.contains(r#""pdfSelection":true"#) {
+                        if let Ok(v)=serde_json::from_str::<serde_json::Value>(&reply) {
+                            if v["pdfSelection"]==true {
+                                if let Some(text)=v["text"].as_str() {
+                                    if self.pdf_panel.as_ref().is_some_and(|p|p.id==id && p.watch==v["watch"].as_u64().unwrap_or(0) && p.last!=text)
+                                        && self.tabs[self.active].id==id {
+                                        post(Ev::TrPdf(id,text.into(),POINT::default()));
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                    }
                     if reply.contains(r#""pdfNative":true"#) {
                         if let Ok(v)=serde_json::from_str::<serde_json::Value>(&reply) {
                             if v["pdfNative"]==true {
                                 self.pdf_busy=false; native=true;
                                 let pending=self.pdf_pending.take();
-                                if let Some((pid,url,label,at))=pending {
+                                if let Some((pid,url,label,at,source,side))=pending {
                                     if let Some(i)=self.index(pid).filter(|i|self.tabs[*i].url==url) {
                                         self.tabs[i].translating=false;
                                         if i==self.active && pid==id {
-                                            if let Some(t)=v["text"].as_str(){self.modals.push(Modal::PdfResult(label,t.into(),at));}
-                                            else{self.modals.push(Modal::Msg(v["err"].as_str().unwrap_or("PDF 翻译失败").into()));}
+                                            let result=v["text"].as_str().unwrap_or_else(||v["err"].as_str().unwrap_or("PDF 翻译失败"));
+                                            if side {
+                                                if self.pdf_panel.as_ref().is_some_and(|p|p.id==pid && p.url==url && p.last==source) {
+                                                    self.set_pdf_panel_text(result,v["text"].is_string());
+                                                }
+                                            }else if v["text"].is_string(){self.modals.push(Modal::PdfResult(label,result.into(),at));}
+                                            else{self.modals.push(Modal::Msg(result.into()));}
                                         }
                                     }
+                                }
+                                if let Some(p)=&mut self.pdf_panel {
+                                    if let Some(t)=p.queued.take(){post(Ev::TrPdf(p.id,t,POINT::default()));}
                                 }
                                 continue;
                             }
@@ -2390,7 +2447,8 @@ impl App {
             Ev::TrPage | Ev::TrBilingual => {
                 let bilingual = matches!(ev, Ev::TrBilingual);
                 if crate::translate::is_pdf_url(&self.tabs[self.active].url) {
-                    self.modals.push(Modal::Msg("PDF 阅读器：选中文字后右键「翻译所选文字」，即可在阅读器内查看译文。原 PDF 不会被修改。".into()));return;
+                    let id=self.tabs[self.active].id;
+                    self.handle(Ev::TogglePdfPanel(id));return;
                 }
                 let pref = if self.private { crate::ai_translate::Preferences::default() } else { crate::ai_translate::Preferences::load(&self.dir) };
                 let ai = if pref.provider == 0 { None } else {
@@ -2410,7 +2468,7 @@ impl App {
                 }
             }
             Ev::TrRestore => {
-                if self.pdf_pending.as_ref().is_some_and(|(id,_,_,_)|*id==self.tabs[self.active].id) {
+                if self.pdf_pending.as_ref().is_some_and(|(id,_,_,_,_,_)|*id==self.tabs[self.active].id) {
                     self.pdf_pending=None;
                     self.tabs[self.active].translating=false;
                 }
@@ -3258,6 +3316,42 @@ impl App {
 
     // ---- layout ----
 
+    fn set_pdf_panel_text(&mut self,text:&str,valid:bool){
+        if let Some(p)=&mut self.pdf_panel {
+            p.result=if valid{text.into()}else{String::new()};
+            let _=unsafe{SetWindowTextW(p.edit,&HSTRING::from(text.replace('\n',"\r\n")))};
+        }
+    }
+    fn open_pdf_panel(&mut self){
+        self.close_pdf_panel();
+        let t=&self.tabs[self.active];
+        let id=t.id;let url=t.url.clone();
+        let inst=HINSTANCE(unsafe{GetWindowLongPtrW(self.hwnd,GWLP_HINSTANCE)} as *mut _);
+        let edit=unsafe{CreateWindowExW(WINDOW_EX_STYLE(0),w!("EDIT"),None,
+            WS_CHILD|WS_VSCROLL|WINDOW_STYLE((ES_MULTILINE|ES_AUTOVSCROLL|ES_READONLY) as u32),
+            0,0,1,1,Some(self.hwnd),None,Some(inst),None).unwrap_or_default()};
+        if edit.0.is_null(){self.modals.push(Modal::Msg("无法创建 PDF 翻译栏".into()));return;}
+        unsafe{let _=SendMessageW(edit,WM_SETFONT,Some(WPARAM(self.fonts.ui.0.0 as usize)),Some(LPARAM(1)));}
+        static WATCH:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
+        let watch=WATCH.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+        let stop=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.pdf_panel=Some(PdfPanel{id,url,edit,watch,stop:stop.clone(),last:String::new(),queued:None,result:String::new()});
+        self.set_pdf_panel_text("在左侧 PDF 中划选单词或句子，松开鼠标即可自动翻译。\r\n\r\n仅使用 Hy-MT3 本地服务，无云端回退。",false);
+        crate::pdf_watch::start(self.hwnd.0 as isize,id,watch,stop,self.tr_tx.clone());
+    }
+    fn close_pdf_panel(&mut self){
+        if let Some(p)=self.pdf_panel.take(){
+            if self.pdf_pending.as_ref().is_some_and(|(id,_,_,_,_,side)|*id==p.id && *side){
+                self.pdf_pending=None;
+                if let Some(i)=self.index(p.id){self.tabs[i].translating=false;}
+            }
+            let _=unsafe{DestroyWindow(p.edit)};
+        }
+    }
+    pub(super) fn pdf_width(&self,client:i32,left:i32)->i32{
+        if self.pdf_panel.is_none() || self.minimized || self.page_full || client-left<self.s(560){return 0;}
+        self.s(self.pdf_panel_width).clamp(self.s(240),(client-left-self.s(300)).max(self.s(240)))
+    }
     /// Match the child windows (address box, web page) with the state.
     fn sync(&mut self) {
         self.apply_fullscreen();
@@ -3269,7 +3363,11 @@ impl App {
         // Widened side tabs push the page aside instead of narrowing it, so its content is not laid out again.
         let wide = self.side_grows() && self.side_open && side > 0;
         let left = if wide { self.s(224) } else { side };
-        let content = rect(left, top, r.right - side, (r.bottom - top).max(0));
+        if self.pdf_panel.as_ref().is_some_and(|p|p.id!=self.tabs[self.active].id || p.url!=self.tabs[self.active].url || self.tabs[self.active].page!=Page::Web || self.page_full){
+            self.close_pdf_panel();
+        }
+        let pdf_w=self.pdf_width(r.right,left);
+        let content = rect(left, top, if pdf_w>0 {r.right-left-pdf_w}else{r.right-side},(r.bottom-top).max(0));
         let resized = content != self.content && !self.minimized;
         if resized {
             self.content = content;
@@ -3286,6 +3384,16 @@ impl App {
                 v.show(on);
                 t.shown = on;
                 t.seen = Instant::now();
+            }
+        }
+        if let Some(p)=&self.pdf_panel{
+            unsafe{
+                let want=pdf_w>0 && !min && !intro;
+                if want {
+                    let pad=self.s(14);
+                    let _=SetWindowPos(p.edit,None,r.right-pdf_w+pad,top+self.s(68),(pdf_w-pad*2).max(1),(r.bottom-top-self.s(82)).max(1),SWP_NOZORDER|SWP_NOACTIVATE);
+                }
+                if IsWindowVisible(p.edit).as_bool()!=want{let _=ShowWindow(p.edit,if want{SW_SHOWNA}else{SW_HIDE});}
             }
         }
         let o = self.omni_rect(r.right);
@@ -3658,6 +3766,9 @@ impl App {
         }
         let Some(h) = h else { return };
         match h {
+            Hit::PdfSplit => {}
+            Hit::PdfClose => self.close_pdf_panel(),
+            Hit::PdfCopy => self.handle(Ev::PdfPanelCopy),
             Hit::Tab(_) | Hit::Omni | Hit::Seek | Hit::Bar => {}
             Hit::SeekClear => self.handle(Ev::SeekClear),
             Hit::TabClose(id) => {
@@ -3750,6 +3861,11 @@ impl App {
     }
 
     fn mouse_move(&mut self, x: i32, y: i32, left: bool) -> bool {
+        if left && self.pressed==Some(Hit::PdfSplit){
+            let old=self.pdf_panel_width;
+            self.pdf_panel_width=((self.client_w()-x)*96/self.dpi.max(1)).clamp(240,1200);
+            return old!=self.pdf_panel_width;
+        }
         if left && self.pressed == Some(Hit::Bar) {
             let old = self.scroll;
             self.bar_drag(y);

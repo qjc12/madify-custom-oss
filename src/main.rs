@@ -15,6 +15,7 @@ mod lang;
 mod media;
 mod note;
 mod passwords;
+mod pdf_watch;
 mod scene;
 mod shell;
 mod store;
@@ -470,7 +471,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             let _ = EndPaint(hwnd, &ps);
         }
         WM_ERASEBKGND => return LRESULT(1),
-        WM_CTLCOLOREDIT => return edit_colors(hwnd, msg, wp, lp),
+        WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => return edit_colors(hwnd, msg, wp, lp),
         WM_COMMAND if lp.0 != 0 => {
             let code = (wp.0 >> 16) as u32;
             if code == EN_CHANGE {

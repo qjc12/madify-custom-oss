@@ -685,6 +685,21 @@ impl App {
             bar.copy_to(if web { dc } else { buf.dc }, side_x(0, side, r.right), top);
         }
         buf.copy_to(dc, 0, 0);
+        let pdf_w=self.pdf_width(r.right,self.content.left);
+        if web && pdf_w>0 {
+            let p=Surface::new(dc,pdf_w,(r.bottom-top).max(1));let c=Canvas::new(&p);
+            let s=|v:i32|self.s(v);let k=self.col();let x=r.right-pdf_w;
+            c.fill(&rect(0,0,pdf_w,(r.bottom-top).max(1)),k.page);
+            c.fill(&rect(0,0,s(7),(r.bottom-top).max(1)),lerp(k.bar,k.text,0.12));
+            c.text("PDF 分栏翻译",&rect(s(16),s(8),pdf_w-s(104),s(28)),&self.fonts.title,k.text,LEFT);
+            c.text("Hy-MT3 本地 · 划选即译",&rect(s(16),s(39),pdf_w-s(30),s(18)),&self.fonts.small,k.dim,LEFT);
+            c.text("复制",&rect(pdf_w-s(82),s(8),s(38),s(28)),&self.fonts.small,k.text,CENTER);
+            c.text("\u{E711}",&rect(pdf_w-s(39),s(8),s(28),s(28)),&self.fonts.icon,k.text,CENTER);
+            self.hits.push((rect(x,top,s(8),r.bottom-top),Hit::PdfSplit));
+            self.hits.push((rect(x+pdf_w-s(82),top+s(8),s(38),s(28)),Hit::PdfCopy));
+            self.hits.push((rect(x+pdf_w-s(39),top+s(8),s(28),s(28)),Hit::PdfClose));
+            p.copy_to(dc,x,top);
+        }
         if self.scroll > self.scroll_max {
             // The page became shorter (a row was deleted, the window grew): paint again at a valid position.
             self.scroll = self.scroll_max;
@@ -2723,6 +2738,13 @@ impl App {
                 }
                 Modal::TranslateMenu => {
                     let t = &self.tabs[self.active];
+                    if crate::translate::is_pdf_url(&t.url) || self.pdf_panel.as_ref().is_some_and(|p|p.id==t.id) {
+                        let active=self.pdf_panel.is_some();
+                        let mut v=vec![Item{look:Look::Row,glyph:"\u{E8A9}",text:if active{"关闭 PDF 分栏翻译"}else{"开启 PDF 分栏翻译"}.into(),key:String::new(),on:active,ev:Some(Ev::TogglePdfPanel(t.id))}];
+                        v.push(Item{look:Look::Row,glyph:"",text:"划选文字自动本地翻译".into(),key:String::new(),on:false,ev:None});
+                        v.push(Item{look:Look::Row,glyph:"\u{E713}",text:"其他翻译引擎 ›".into(),key:String::new(),on:false,ev:Some(Ev::TrEngine)});
+                        self.open_menu(v,330,13,Some(Hit::Translate));continue;
+                    }
                     let mut v = vec![if t.translating {
                         item("\u{E711}", "Menerjemahkan… klik untuk batal", "", Some(Ev::TrRestore))
                     } else if t.translated {
@@ -2860,6 +2882,10 @@ impl App {
     fn page_menu(&self, id: u64, ask: Rc<engine::PageAsk>, items: Vec<engine::PageItem>, at: POINT, link: &str, text: &str, pdf: bool) -> Vec<Item> {
         let row = |glyph, text: String, key: &str, ev| Item { look: Look::Row, glyph, text, key: key.into(), on: false, ev };
         let mut v = Vec::new();
+        if id!=0 && (pdf || crate::translate::is_pdf_url(&self.tabs[self.active].url)) {
+            let on=self.pdf_panel.as_ref().is_some_and(|p|p.id==id);
+            v.push(row("\u{E8A9}",if on{"关闭 PDF 分栏翻译"}else{"开启 PDF 分栏翻译"}.into(),"",Some(Ev::TogglePdfPanel(id))));
+        }
         if id != 0 && !text.is_empty() {
             let mut short: String = text.chars().take(24).collect();
             if text.chars().count() > 24 {
