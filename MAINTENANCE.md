@@ -48,3 +48,8 @@ Original text and translated text are checked against actual browser line geomet
 
 ## r9 PDF toolbar and engine order
 A native translation toggle occupies a measured free slot in the PDF viewer toolbar; the address-bar entry and context menu remain as fallbacks when the window is too narrow. Only accessible toolbar geometry is queried after layout changes, never the document contents. Per-profile PDF engine ordering, selected engine and sidebar width persist locally; Google is the normal default, online translation sends only an explicitly selected passage, local mode remains available and private windows use only the local provider.
+
+## 单词发音与欧路生词本（r10）
+- 英文单词网页划词卡显示发音和星标，右键选择单词也可发音或收藏；PDF 分栏选择单词后出现发音/收藏。网页浮层收藏经本机确认，防止网页代替用户提交；隐私窗口不允许收藏。
+- 使用同目录 WordTools.exe，按需调用 Windows SAPI 英语语音；不启动常驻语音服务。NativeSearch 和 Madify 共用同一份欧路授权：从翻译引擎菜单进入“欧路生词本授权”，在本机窗口粘贴官方完整 NIS 授权值，验证后 DPAPI 加密保存。仅向欧路发送明确选择的单词，不提交句子或浏览历史；默认英语生词本，手机使用同一账号同步。真实收藏需用户授权后验证。
+- 构建另执行 `wordtools/Build-WordTools.ps1 -Zig C:\path\zig.exe -Output C:\path\WordTools.exe`（Zig 0.15.2）。将 WordTools.exe 与 Madify.exe、WebView2Loader.dll 同目录；升级时保留此组件。88 Rust 测试、DOM 快速查词/星标合成点击保护、双语排版及菜单测试通过。

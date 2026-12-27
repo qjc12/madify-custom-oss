@@ -135,6 +135,9 @@ pub enum Ev {
     TogglePdfPanel(u64),
     OpenPdfSelection(u64,String),
     PdfPanelCopy,
+    WordAction(String,bool),
+    WordConfig,
+    PdfWordAction(bool),
     PdfEngine(u8),
     PdfEngineMenu,
     PdfEngineOrder,
@@ -395,7 +398,7 @@ pub const PDF_TOOLBAR_ID:i32=3;
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Hit {
     Tab(u64), TabClose(u64), TabAudio(u64), NewTab, Side, Back, Forward, Reload, Home, Star, Reader, Translate, Media, Menu, Omni, Tool(u8),
-    PdfSplit, PdfClose, PdfCopy, PdfEngine,
+    PdfSplit, PdfClose, PdfCopy, PdfEngine, PdfSpeak, PdfFavorite,
     Mark(usize), Folder(usize), MoreMarks(usize), Wall, Row(usize), RowDel(usize), ClearHistory, AddMark, Seek, SeekClear, Bar,
     Close, Max, Min, Meter, Burn, Shield, Nav(usize), Set(u8, u8), Group(u8),
     Downloads, PickDns, Upgrade, NoNews, Dl(usize, u8), Ext(usize, u8), Intro(u8), Login, Logout,
@@ -716,6 +719,8 @@ pub struct App {
     pdf_toolbar_placed:Option<RECT>,
     pdf_toolbar_seq:u64,
     pdf_toolbar_open:bool,
+    last_quick_word:Option<(u64,String,Instant)>,
+    last_word_action:Option<Instant>,
     media_tx: std::sync::mpsc::Sender<MediaReply>,
     media_rx: std::sync::mpsc::Receiver<MediaReply>,
 }
@@ -921,7 +926,7 @@ impl App {
             pdf_panel: None,
             pdf_panel_width:pdf_width,
             pdf_preference,pdf_toolbar_button:unsafe{CreateWindowExW(WINDOW_EX_STYLE(0),w!("BUTTON"),w!("翻译"),WS_CHILD|WS_TABSTOP|WINDOW_STYLE(BS_OWNERDRAW as u32),0,0,1,1,Some(hwnd),Some(HMENU(PDF_TOOLBAR_ID as _)),Some(HINSTANCE(GetWindowLongPtrW(hwnd,GWLP_HINSTANCE) as _)),None).unwrap_or_default()},
-            pdf_toolbar_key:None,pdf_toolbar_slot:None,pdf_toolbar_placed:None,pdf_toolbar_seq:0,pdf_toolbar_open:false,
+            pdf_toolbar_key:None,pdf_toolbar_slot:None,pdf_toolbar_placed:None,pdf_toolbar_seq:0,pdf_toolbar_open:false,last_quick_word:None,last_word_action:None,
             media_tx,
             media_rx,
         };
@@ -1973,6 +1978,12 @@ impl App {
                     if !text.is_empty(){post(Ev::TrPdf(id,text,POINT::default()));}
                 }
             }
+            Ev::WordConfig => {if !self.private{if let Err(e)=crate::word_tools::launch("--configure",""){self.modals.push(Modal::Msg(e));}}}
+            Ev::WordAction(word,favorite) => {
+                if favorite&&self.private{return;}
+                if let Err(e)=crate::word_tools::launch(if favorite{"--favorite"}else{"--speak"},&word){self.modals.push(Modal::Msg(e));}
+            }
+            Ev::PdfWordAction(favorite) => {if let Some(p)=&self.pdf_panel{if crate::word_tools::valid_word(&p.last){post(Ev::WordAction(p.last.clone(),favorite));}}}
             Ev::PdfPanelCopy => {
                 if let Some(p)=&self.pdf_panel{if !p.result.is_empty(){let _=crate::set_clip(self.hwnd,&p.result);}}
             }
@@ -2449,6 +2460,22 @@ impl App {
             Ev::InstallCrx(id) => self.fetch_ext(id),
             Ev::TrReq(id, raw) => {
                 let v = serde_json::from_str::<serde_json::Value>(&raw).unwrap_or_default();
+                if v["kind"]=="wordAction" {
+                    // WebMessage is untrusted. Match the recent quick lookup of the active
+                    // foreground tab, throttle, and require a native confirmation for ANY save.
+                    let word=v["word"].as_str().unwrap_or("").trim();
+                    let favorite=v["action"]=="favorite";
+                    let speak=v["action"]=="speak";
+                    let matches=self.last_quick_word.as_ref().is_some_and(|(tab,w,t)|*tab==id&&w==word&&t.elapsed()<Duration::from_secs(600));
+                    if (favorite||speak)&&(!favorite||!self.private)&&matches&&crate::word_tools::valid_word(word)&&self.tabs[self.active].id==id&&unsafe{GetForegroundWindow()}==self.hwnd&&self.last_word_action.is_none_or(|t|t.elapsed()>Duration::from_millis(800)){
+                        self.last_word_action=Some(Instant::now());
+                        if let Err(e)=crate::word_tools::launch(if favorite{"--favorite-confirm"}else{"--speak"},word){self.modals.push(Modal::Msg(e));}
+                    }
+                    return;
+                }
+                if v["kind"]=="quick"&&self.tabs[self.active].id==id{
+                    self.last_quick_word=v["text"].as_str().map(str::trim).filter(|w|crate::word_tools::valid_word(w)).map(|w|(id,w.to_string(),Instant::now()));
+                }
                 if v["kind"] == "state" {
                     if let Some(i) = self.index(id) {
                         self.tabs[i].translated = v["on"] == true;
@@ -3982,6 +4009,8 @@ impl App {
             Hit::PdfClose => self.close_pdf_panel(),
             Hit::PdfCopy => self.handle(Ev::PdfPanelCopy),
             Hit::PdfEngine => self.handle(Ev::PdfEngineMenu),
+            Hit::PdfSpeak => self.handle(Ev::PdfWordAction(false)),
+            Hit::PdfFavorite => self.handle(Ev::PdfWordAction(true)),
             Hit::Tab(_) | Hit::Omni | Hit::Seek | Hit::Bar => {}
             Hit::SeekClear => self.handle(Ev::SeekClear),
             Hit::TabClose(id) => {

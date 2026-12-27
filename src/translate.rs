@@ -526,6 +526,9 @@ const SPK_ICON=()=>svg(14,'M11 5 6 9H2v6h4l5 4z','M15.54 8.46a5 5 0 0 1 0 7.07')
 const COPY_ICON=()=>svg(14,'M11 9h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-9a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2z','M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1');
 const OK_ICON=()=>svg(14,'M20 6 9 17l-5-5');
 const X_ICON=()=>svg(14,'M18 6 6 18','M6 6l12 12');
+const STAR_ICON=()=>svg(14,'M12 2l3 7 7 .6-5.3 4.7 1.7 7-6.4-3.8-6.4 3.8 1.7-7L2 9.6 9 9z');
+function englishWord(s){return s.length<=80&&/^[A-Za-z]+(?:[-'][A-Za-z]+)*$/.test(s);}
+
 function placeCard(r){
   const w=Math.min(320,window.innerWidth-16);
   const h=ST.card.offsetHeight||120;
@@ -536,7 +539,7 @@ function placeCard(r){
   ST.card.style.left=cx+'px';
   ST.card.style.top=cy+'px';
 }
-function renderCardHeader(pairText,tl,onSpeak,onCopy){
+function renderCardHeader(pairText,tl,onSpeak,onCopy,word){
   const head=document.createElement('div');
   head.className='head';
   const pair=document.createElement('span');
@@ -562,7 +565,13 @@ function renderCardHeader(pairText,tl,onSpeak,onCopy){
   const cls=document.createElement('button');
   cls.className='ib';cls.type='button';cls.title=CFG.close;cls.append(X_ICON());
   cls.addEventListener('click',hideQuick);
-  head.append(pair,sel,spk,cp,cls);
+  head.append(pair,sel,spk);
+  if(word&&englishWord(word)){
+    const star=document.createElement('button');star.className='ib';star.type='button';star.title='收藏到欧路生词本';star.setAttribute('aria-label',star.title);star.append(STAR_ICON());
+    star.addEventListener('click',e=>{if(e.isTrusted)post({__madify_tr:true,kind:'wordAction',doc:DOC,action:'favorite',word});});
+    head.appendChild(star);
+  }
+  head.append(cp,cls);
   return head;
 }
 function openQuick(text,rect,tl,autoFlip){
@@ -601,7 +610,8 @@ function openQuick(text,rect,tl,autoFlip){
         b.appendChild(dbox);
       }
       const pair=shortCode(r.src)+' → '+shortCode(r.tl);
-      ST.card.append(renderCardHeader(pair,r.tl,()=>speak(text,r.src),cp=>copyText(r.text,cp)),b);
+      const word=text.trim(),isWord=englishWord(word);
+      ST.card.append(renderCardHeader(pair,r.tl,e=>{if(isWord){if(e.isTrusted)post({__madify_tr:true,kind:'wordAction',doc:DOC,action:'speak',word});}else speak(text,r.src);},cp=>copyText(r.text,cp),isWord?word:null),b);
       placeCard(rect);
     }).catch(err=>{
       if(reqToken!==ST.quickToken||ST.card.style.display==='none')return;

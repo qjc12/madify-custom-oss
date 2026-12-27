@@ -697,13 +697,23 @@ impl App {
             let provider=self.pdf_panel.as_ref().map_or(crate::ai_translate::LOCAL_PROVIDER,|p|p.provider);
             let label=format!("{}  ▾",crate::ai_translate::PDF_LABELS[provider as usize]);
             let progress=self.pdf_panel.as_ref().and_then(|p|p.progress);
-            let reserved=if progress.is_some(){s(60)}else{0};
+            let word=self.pdf_panel.as_ref().is_some_and(|p|crate::word_tools::valid_word(&p.last));
+            let actions=if word{if self.private{s(34)}else{s(70)}}else{0};
+            let progress_w=if progress.is_some(){s(60)}else{0};
+            let reserved=actions+progress_w;
             let er=rect(s(14),s(38),pdf_w-s(28)-reserved,s(24));
             c.text(&label,&er,&self.fonts.small,self.ac(),LEFT);
             self.hits.push((rect(x+s(14),top+s(38),pdf_w-s(28)-reserved,s(24)),Hit::PdfEngine));
             if let Some((done,total))=progress{
                 let status=if total==0{"翻译中".to_string()}else{format!("{done}/{total}")};
-                c.text(&status,&rect(pdf_w-s(72),s(38),s(58),s(24)),&self.fonts.small,k.dim,RIGHT);
+                c.text(&status,&rect(pdf_w-s(72)-actions,s(38),s(58),s(24)),&self.fonts.small,k.dim,RIGHT);
+            }
+            if word{
+                let start=pdf_w-s(14)-actions;let sp=rect(start,s(38),s(34),s(24));
+                c.text("发音",&sp,&self.fonts.small,self.ac(),CENTER);
+                self.hits.push((rect(x+start,top+s(38),s(34),s(24)),Hit::PdfSpeak));
+                if !self.private{let fav=rect(start+s(36),s(38),s(34),s(24));c.text("收藏",&fav,&self.fonts.small,self.ac(),CENTER);
+                    self.hits.push((rect(x+start+s(36),top+s(38),s(34),s(24)),Hit::PdfFavorite));}
             }
             let ready=self.pdf_panel.as_ref().is_some_and(|p|!p.result.is_empty());
             c.text("复制",&rect(pdf_w-s(82),s(8),s(38),s(28)),&self.fonts.small,if ready{k.text}else{k.dim},CENTER);
@@ -2803,6 +2813,7 @@ impl App {
                         v.push(row("\u{E192}","百度 APP ID",false,Some(Ev::TrConfig(TR_BAIDU_ID))));
                         v.push(row("\u{E192}","百度密钥",false,Some(Ev::TrConfig(TR_BAIDU_SECRET))));
                         v.push(row("\u{E713}","配置其他 API 引擎",false,Some(Ev::TrEngine)));
+                        v.push(row("\u{E192}","欧路生词本授权",false,Some(Ev::WordConfig)));
                     }
                     self.open_menu(v,340,57,Some(Hit::PdfEngine));
                 }
@@ -2841,6 +2852,7 @@ impl App {
                         v.push(row("", "自定义 API 地址 (HTTPS)",false,Some(Ev::TrConfig(TR_ENDPOINT))));
                         v.push(row("", "自定义模型名称",false,Some(Ev::TrConfig(TR_MODEL))));
                     }
+                    if !self.private{v.push(row("\u{E192}","欧路生词本授权",false,Some(Ev::WordConfig)));}
                     self.open_menu(v, 365, 18, Some(Hit::Translate));
                 }
                 Modal::MediaMenu => {
@@ -2934,6 +2946,10 @@ impl App {
             v.push(row("\u{E8A9}",if on{"关闭 PDF 分栏翻译"}else{"开启 PDF 分栏翻译"}.into(),"",Some(if !on&&!text.is_empty(){Ev::OpenPdfSelection(id,text.to_string())}else{Ev::TogglePdfPanel(id)})));
         }
         if id != 0 && !text.is_empty() {
+            if crate::word_tools::valid_word(text){
+                v.push(row("\u{E767}","单词发音".into(),"",Some(Ev::WordAction(text.trim().to_string(),false))));
+                if !self.private{v.push(row("\u{E734}","收藏到欧路生词本".into(),"",Some(Ev::WordAction(text.trim().to_string(),true))));}
+            }
             let mut short: String = text.chars().take(24).collect();
             if text.chars().count() > 24 {
                 short.push('…');
