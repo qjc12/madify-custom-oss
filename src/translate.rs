@@ -37,6 +37,8 @@ const BATCH_MAX_BYTES: usize = 6_000;
 /// Requests served at the same time; a page must not be able to start unlimited threads.
 const JOBS: usize = 4;
 pub const QUICK_MAX_CHARS: usize = 4_000;
+/// Native split pane can handle a long selection as many short requests.
+pub const PDF_MAX_CHARS: usize = 16_000;
 
 /// Recognize native PDF viewer frames as well as local and remote .pdf paths.
 /// The latter covers local file URLs where JS cannot enter the built-in viewer.
@@ -47,32 +49,45 @@ pub fn is_pdf_url(url: &str) -> bool {
 }
 /// Break long selections at spaces when possible; never silently truncate the user's selection.
 fn pdf_parts(text: &str, limit: usize) -> Vec<String> {
-    let mut out=Vec::new(); let mut part=String::new();
-    for word in text.split_inclusive(char::is_whitespace) {
-        if !part.is_empty() && part.len()+word.len()>limit {
-            out.push(std::mem::take(&mut part).trim().to_string());
+    let mut out=Vec::new();
+    let mut remaining=text.trim();
+    while !remaining.is_empty() {
+        if remaining.len()<=limit {out.push(remaining.to_string());break;}
+        let mut end=limit.min(remaining.len());
+        while !remaining.is_char_boundary(end){end-=1;}
+        if end==0{end=remaining.chars().next().unwrap().len_utf8();}
+        // Prefer a complete sentence in the latter half, otherwise a word boundary.
+        // Decimal points within values do not count as sentence ends.
+        let prefix=&remaining[..end];
+        let mut sentence=None;let mut space=None;
+        for (i,c) in prefix.char_indices() {
+            let after=i+c.len_utf8();
+            if c.is_whitespace(){space=Some(i);}
+            if (matches!(c,'。'|'！'|'？'|'；') ||
+                (matches!(c,'.'|'!'|'?'|';') && remaining[after..].chars().next().is_some_and(char::is_whitespace)
+                    && !(c=='.' && prefix[..i].split_whitespace().last().is_some_and(|w|!w.is_empty() && w.bytes().all(|b|b.is_ascii_digit())))))
+                && after>=end/2 {sentence=Some(after);}
         }
-        for c in word.chars() {
-            if !part.is_empty() && part.len()+c.len_utf8()>limit {
-                out.push(std::mem::take(&mut part).trim().to_string());
-            }
-            part.push(c);
-        }
+        let cut=sentence.or(space.filter(|i|*i>=end/3)).filter(|i|*i>0).unwrap_or(end);
+        out.push(remaining[..cut].trim().to_string());
+        remaining=remaining[cut..].trim_start();
     }
-    if !part.trim().is_empty() { out.push(part.trim().to_string()); }
-    out.retain(|s| !s.is_empty()); out
+    out.retain(|s|!s.is_empty());out
 }
 /// Native PDF selection route. Only a host context-menu action may invoke it.
 /// The selected provider is used for every part; never fall back to a different service.
 #[cfg(test)]
 pub fn translate_pdf_selection(text: &str, cfg: Option<&crate::ai_translate::Config>) -> Result<String,String> {
-    translate_pdf_selection_until(text,cfg,None)
+    translate_pdf_selection_progress(text,cfg,None,QUICK_MAX_CHARS,|_,_,_|{})
 }
-pub fn translate_pdf_selection_until(text: &str,cfg:Option<&crate::ai_translate::Config>,stop:Option<&std::sync::atomic::AtomicBool>) -> Result<String,String> {
+/// Short independent requests give long selections visible progress and bounded cancellation.
+pub fn translate_pdf_selection_progress(text:&str,cfg:Option<&crate::ai_translate::Config>,stop:Option<&std::sync::atomic::AtomicBool>,max:usize,mut progress:impl FnMut(usize,usize,&str))->Result<String,String>{
     if text.trim().is_empty() {return Err("请先选中 PDF 中可复制的文字".into());}
-    if text.chars().count()>QUICK_MAX_CHARS {return Err("选区过长，请分段选择（每次最多 4000 字符）".into());}
-    let parts=pdf_parts(text,if cfg.is_some_and(|c|c.is_baidu()){950}else{1500});
-    let mut translated=Vec::new();
+    if text.encode_utf16().count()>max {return Err(format!("选区过长，请分段选择（每次最多 {max} 字符）"));}
+    let limit=if cfg.is_some_and(|c|c.is_local()){560}else if cfg.is_some(){800}else{1200};
+    let parts=pdf_parts(text,limit);
+    let total=parts.len();let mut translated=Vec::new();
+    progress(0,total,"");
     for part in parts {
         if stop.is_some_and(|s|s.load(Ordering::Acquire)){return Err("已取消翻译".into());}
         let result=match cfg {
@@ -87,7 +102,9 @@ pub fn translate_pdf_selection_until(text: &str,cfg:Option<&crate::ai_translate:
             Some(c) => crate::ai_translate::translate(c,&[part]).and_then(|(v,_)|v.into_iter().next().ok_or("翻译为空".into())),
             None => translate_quick(&part,"zh-CN",true).map(|r|r.text),
         }?;
+        if stop.is_some_and(|s|s.load(Ordering::Acquire)){return Err("已取消翻译".into());}
         translated.push(result);
+        progress(translated.len(),total,&translated.join("\n\n"));
     }
     Ok(translated.join("\n\n"))
 }
@@ -1034,6 +1051,19 @@ mod tests {
         assert!(translate_pdf_selection(&"x".repeat(QUICK_MAX_CHARS+1),None).is_err());
     }
 
+    #[test]
+    fn pdf_long_selection_sentence_boundaries_and_cancel(){
+        let text="The specimen was annealed at 400.5 C. Grain growth was observed. The oxide particles impeded migration.";
+        let parts=pdf_parts(text,65);
+        assert!(parts[0].ends_with("observed.") || parts[0].ends_with("C."));
+        assert_eq!(parts.join(" "),text);
+        let stop=std::sync::atomic::AtomicBool::new(true);
+        let mut total=0;
+        let long="The grain boundary moved. ".repeat(300);
+        let e=translate_pdf_selection_progress(&long,None,Some(&stop),PDF_MAX_CHARS,|done,n,_|{assert_eq!(done,0);total=n;}).unwrap_err();
+        assert_eq!(e,"已取消翻译");assert!(total>1);
+        assert!(translate_pdf_selection_progress(&"x".repeat(PDF_MAX_CHARS+1),None,None,PDF_MAX_CHARS,|_,_,_|panic!("overflow must not request")).is_err());
+    }
     #[test]
     fn chunks_respect_limits() {
         let items: Vec<String> = (0..10).map(|i| format!("item{i}")).collect();

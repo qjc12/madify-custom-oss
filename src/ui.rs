@@ -696,9 +696,15 @@ impl App {
             c.text("PDF 分栏翻译",&rect(s(16),s(8),pdf_w-s(104),s(28)),&self.fonts.title,k.text,LEFT);
             let provider=self.pdf_panel.as_ref().map_or(crate::ai_translate::LOCAL_PROVIDER,|p|p.provider);
             let label=format!("{}  ▾",crate::ai_translate::PDF_LABELS[provider as usize]);
-            let er=rect(s(14),s(38),pdf_w-s(28),s(24));
+            let progress=self.pdf_panel.as_ref().and_then(|p|p.progress);
+            let reserved=if progress.is_some(){s(60)}else{0};
+            let er=rect(s(14),s(38),pdf_w-s(28)-reserved,s(24));
             c.text(&label,&er,&self.fonts.small,self.ac(),LEFT);
-            self.hits.push((rect(x+s(14),top+s(38),pdf_w-s(28),s(24)),Hit::PdfEngine));
+            self.hits.push((rect(x+s(14),top+s(38),pdf_w-s(28)-reserved,s(24)),Hit::PdfEngine));
+            if let Some((done,total))=progress{
+                let status=if total==0{"翻译中".to_string()}else{format!("{done}/{total}")};
+                c.text(&status,&rect(pdf_w-s(72),s(38),s(58),s(24)),&self.fonts.small,k.dim,RIGHT);
+            }
             let ready=self.pdf_panel.as_ref().is_some_and(|p|!p.result.is_empty());
             c.text("复制",&rect(pdf_w-s(82),s(8),s(38),s(28)),&self.fonts.small,if ready{k.text}else{k.dim},CENTER);
             c.text("\u{E711}",&rect(pdf_w-s(39),s(8),s(28),s(28)),&self.fonts.icon,k.text,CENTER);
@@ -2748,7 +2754,6 @@ impl App {
                     if crate::translate::is_pdf_url(&t.url) || self.pdf_panel.as_ref().is_some_and(|p|p.id==t.id) {
                         let active=self.pdf_panel.is_some();
                         let mut v=vec![Item{look:Look::Row,glyph:"\u{E8A9}",text:if active{"关闭 PDF 分栏翻译"}else{"开启 PDF 分栏翻译"}.into(),key:String::new(),on:active,ev:Some(Ev::TogglePdfPanel(t.id))}];
-                        v.push(Item{look:Look::Row,glyph:"",text:"划选文字自动翻译 · 默认本地".into(),key:String::new(),on:false,ev:None});
                         v.push(Item{look:Look::Row,glyph:"\u{E713}",text:"其他翻译引擎 ›".into(),key:String::new(),on:false,ev:Some(Ev::TrEngine)});
                         self.open_menu(v,330,13,Some(Hit::Translate));continue;
                     }
@@ -2911,7 +2916,7 @@ impl App {
         let mut v = Vec::new();
         if id!=0 && (pdf || crate::translate::is_pdf_url(&self.tabs[self.active].url)) {
             let on=self.pdf_panel.as_ref().is_some_and(|p|p.id==id);
-            v.push(row("\u{E8A9}",if on{"关闭 PDF 分栏翻译"}else{"开启 PDF 分栏翻译"}.into(),"",Some(Ev::TogglePdfPanel(id))));
+            v.push(row("\u{E8A9}",if on{"关闭 PDF 分栏翻译"}else{"开启 PDF 分栏翻译"}.into(),"",Some(if !on&&!text.is_empty(){Ev::OpenPdfSelection(id,text.to_string())}else{Ev::TogglePdfPanel(id)})));
         }
         if id != 0 && !text.is_empty() {
             let mut short: String = text.chars().take(24).collect();

@@ -133,6 +133,7 @@ pub enum Ev {
     TrText(u64, String, POINT),
     TrPdf(u64, String, POINT),
     TogglePdfPanel(u64),
+    OpenPdfSelection(u64,String),
     PdfPanelCopy,
     PdfEngine(u8),
     PdfEngineMenu,
@@ -709,6 +710,8 @@ struct PdfPanel {
     stop:std::sync::Arc<std::sync::atomic::AtomicBool>,
     last:String, queued:Option<String>, result:String,
     provider:u8, job:Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    probe:Option<(Instant,POINT)>, last_probe:Option<(Instant,POINT)>, progress:Option<(u64,u64)>,
+    probe_seq:u64, keyboard_probe:bool,
 }
 impl Drop for PdfPanel {
     fn drop(&mut self){self.stop.store(true,std::sync::atomic::Ordering::Release);if let Some(job)=&self.job{job.store(true,std::sync::atomic::Ordering::Release);}}
@@ -1945,6 +1948,12 @@ impl App {
                 if self.pdf_panel.as_ref().is_some_and(|p|p.id==id){self.close_pdf_panel();}
                 else if self.tabs[self.active].id==id && self.tabs[self.active].page==Page::Web {self.open_pdf_panel();}
             }
+            Ev::OpenPdfSelection(id,text)=>{
+                if self.tabs[self.active].id==id && self.tabs[self.active].page==Page::Web {
+                    self.open_pdf_panel();
+                    if !text.is_empty(){post(Ev::TrPdf(id,text,POINT::default()));}
+                }
+            }
             Ev::PdfPanelCopy => {
                 if let Some(p)=&self.pdf_panel{if !p.result.is_empty(){let _=crate::set_clip(self.hwnd,&p.result);}}
             }
@@ -1964,25 +1973,31 @@ impl App {
                     }
                     p.provider=provider;p.queued=None;p.result.clear();
                     let (id,text)=(p.id,p.last.clone());
-                    if text.is_empty(){self.set_pdf_panel_text("划选左侧原文，松开鼠标即可翻译。",false);}
+                    if text.is_empty(){self.set_pdf_panel_text("",false);}
                     else{self.handle(Ev::TrPdf(id,text,POINT::default()));}
                 }
             }
             Ev::TrPdf(id, text, at) => {
                 if self.tabs[self.active].id != id || self.tabs[self.active].page != Page::Web {return;}
                 let side=self.pdf_panel.as_ref().is_some_and(|p|p.id==id);
+                let max=if side{crate::translate::PDF_MAX_CHARS}else{crate::translate::QUICK_MAX_CHARS};
                 if side {
-                    if let Some(p)=&mut self.pdf_panel{p.last=text.clone();p.result.clear();}
-                    self.set_pdf_panel_text("正在翻译选区…",false);
+                    if let Some(p)=&mut self.pdf_panel{
+                        p.last=text.clone();p.result.clear();p.queued=None;
+                        if let Some(job)=p.job.take(){job.store(true,std::sync::atomic::Ordering::Release);}
+                    }
+                    self.set_pdf_panel_progress(0,0,"");
                 }
-                if self.pdf_busy {
-                    if side {if let Some(p)=&mut self.pdf_panel{p.queued=Some(text);}}
-                    else{self.modals.push(Modal::Msg("正在翻译另一段 PDF 文字，请稍后再试".into()));}
+                if text.encode_utf16().count()>max {
+                    let msg=format!("选区过长，请分段选择（每次最多 {max} 字符）");
+                    if side{self.set_pdf_panel_text(&msg,false);}
+                    else{self.modals.push(Modal::Msg(msg));}
                     return;
                 }
-                if text.chars().count()>crate::translate::QUICK_MAX_CHARS {
-                    if side{self.set_pdf_panel_text("选区过长，请分段选择（每次最多 4000 字符）",false);}
-                    else{self.modals.push(Modal::Msg("选区过长，请分段选择（每次最多 4000 字符）".into()));}
+                if self.pdf_busy {
+                    if side {if let Some(p)=&mut self.pdf_panel{p.queued=Some(text);}
+                        self.set_pdf_panel_progress(0,0,"");}
+                    else{self.modals.push(Modal::Msg("正在翻译另一段 PDF 文字，请稍后再试".into()));}
                     return;
                 }
                 let mut pref=if self.private {crate::ai_translate::Preferences::default()} else {crate::ai_translate::Preferences::load(&self.dir)};
@@ -1998,7 +2013,13 @@ impl App {
                 self.pdf_busy=true;tab.translating=true;
                 let (tx,hwnd)=(self.tr_tx.clone(),self.hwnd.0 as isize);
                 std::thread::spawn(move||{
-                    let result=crate::translate::translate_pdf_selection_until(&text,cfg.as_ref(),stop.as_deref());
+                    let result=crate::translate::translate_pdf_selection_progress(&text,cfg.as_ref(),stop.as_deref(),max,|done,total,translated|{
+                        if side && !stop.as_ref().is_some_and(|s|s.load(std::sync::atomic::Ordering::Acquire)) {
+                            let msg=serde_json::json!({"pdfProgress":true,"done":done,"total":total,"text":translated}).to_string();
+                            let _=tx.send((id,msg));
+                            let _=unsafe{PostMessageW(Some(HWND(hwnd as _)),WM_TRANSLATE,WPARAM(0),LPARAM(0))};
+                        }
+                    });
                     let answer=match result {
                         Ok(text)=>serde_json::json!({"pdfNative":true,"text":text}),
                         Err(e)=>serde_json::json!({"pdfNative":true,"err":e}),
@@ -2048,6 +2069,15 @@ impl App {
                 }
             }
             Ev::PageMenu(id, mut m) => {
+                // A native selection probe never chooses a menu command or shows a menu.
+                if m.pdf && self.pdf_panel.as_ref().is_some_and(|p|p.id==id && p.probe.is_some_and(|(t,at)|t.elapsed()<Duration::from_millis(1200) && (p.keyboard_probe || pdf_probe_matches(at,m.at,unsafe{windows::Win32::UI::HiDpi::GetDpiForWindow(self.hwnd)})))) {
+                    if let Some(p)=&mut self.pdf_panel {p.probe=None;p.keyboard_probe=false;}
+                    if self.tabs[self.active].id==id && !m.text.is_empty(){
+                        let text=std::mem::take(&mut m.text);drop(m);
+                        self.handle(Ev::TrPdf(id,text,POINT::default()));
+                    }
+                    return;
+                }
                 // Without this tab in front the menu has no place; dropping it tells the engine.
                 if self.tabs[self.active].id == id && self.tabs[self.active].page == Page::Web {
                     (m.at.x, m.at.y) = (m.at.x + self.content.left, m.at.y + self.content.top);
@@ -2425,13 +2455,78 @@ impl App {
             Ev::TrMsg => {
                 let mut native=false;
                 while let Ok((id, reply)) = self.tr_rx.try_recv() {
-                    if reply.contains(r#""pdfSelection":true"#) {
+                    if reply.contains(r#""pdfProbeFallback":true"#) {
+                        if let Ok(v)=serde_json::from_str::<serde_json::Value>(&reply){
+                            if self.pdf_panel.as_ref().is_some_and(|p|p.id==id && p.watch==v["watch"].as_u64().unwrap_or(0) && p.probe_seq==v["seq"].as_u64().unwrap_or(0) && p.keyboard_probe && p.probe.is_some()) && self.tabs[self.active].id==id{
+                                let end=POINT{x:v["x"].as_i64().unwrap_or(0) as i32,y:v["y"].as_i64().unwrap_or(0) as i32};
+                                if let Some(p)=&mut self.pdf_panel{p.keyboard_probe=false;}
+                                self.pdf_mouse_probe(end);
+                            }
+                        }
+                        continue;
+                    }
+                    if reply.contains(r#""pdfGesture":true"#) || reply.contains(r#""pdfGestureStart":true"#) {
                         if let Ok(v)=serde_json::from_str::<serde_json::Value>(&reply) {
-                            if v["pdfSelection"]==true {
-                                if let Some(text)=v["text"].as_str() {
-                                    if self.pdf_panel.as_ref().is_some_and(|p|p.id==id && p.watch==v["watch"].as_u64().unwrap_or(0) && p.last!=text)
-                                        && self.tabs[self.active].id==id {
-                                        post(Ev::TrPdf(id,text.into(),POINT::default()));
+                            if self.pdf_panel.as_ref().is_some_and(|p|p.id==id && p.watch==v["watch"].as_u64().unwrap_or(0)) && self.tabs[self.active].id==id {
+                                let p=POINT{x:v["x"].as_i64().unwrap_or(0) as i32,y:v["y"].as_i64().unwrap_or(0) as i32};
+                                let mut client=p;let _=unsafe{ScreenToClient(self.hwnd,&mut client)};
+                                let rect=self.web_rect();let inside=|p:POINT|p.x>rect.left+self.s(4)&&p.x<rect.right-self.s(18)&&p.y>rect.top+self.s(42)&&p.y<rect.bottom-self.s(12);
+                                if v["pdfGestureStart"]==true && inside(client){
+                                    if let Some(p)=&mut self.pdf_panel{if let Some(job)=p.job.take(){job.store(true,std::sync::atomic::Ordering::Release);}p.queued=None;p.last.clear();p.probe=None;}
+                                    self.set_pdf_panel_text("",false);native=true;
+                                }else if v["pdfGesture"]==true{
+                                    let first=POINT{x:v["sx"].as_i64().unwrap_or(0) as i32,y:v["sy"].as_i64().unwrap_or(0) as i32};
+                                    let mut first_client=first;let _=unsafe{ScreenToClient(self.hwnd,&mut first_client)};
+                                    if inside(first_client)&&inside(client) && !self.pdf_panel.as_ref().is_some_and(|p|p.probe.is_some_and(|(t,_)|t.elapsed()<Duration::from_millis(1200)) ||
+                                        (v["uia"]==true && p.last_probe.is_some_and(|(t,last)|t.elapsed()<Duration::from_millis(850) && (last.x-client.x+rect.left).abs()<24 && (last.y-client.y+rect.top).abs()<24))){
+                                        let end=if v["drag"]==true{crate::pdf_watch::inside_end(first,p,self.dpi)}
+                                            else if v["uia"]==true && v["motion"]==true{
+                                                let from=POINT{x:v["mx"].as_i64().unwrap_or(p.x as i64) as i32,y:v["my"].as_i64().unwrap_or(p.y as i64) as i32};
+                                                crate::pdf_watch::inside_end(from,p,self.dpi)
+                                            }else{p};
+                                        let mut at=end;let _=unsafe{ScreenToClient(self.hwnd,&mut at)};
+                                        let at=POINT{x:(at.x-rect.left).max(0),y:(at.y-rect.top).max(0)};
+                                        if let Some(p)=&mut self.pdf_panel{
+                                            if let Some(job)=p.job.take(){job.store(true,std::sync::atomic::Ordering::Release);}
+                                            p.queued=None;p.last.clear();p.probe=Some((Instant::now(),at));p.last_probe=p.probe;
+                                            p.probe_seq=p.probe_seq.wrapping_add(1);p.keyboard_probe=true;
+                                        }
+                                        self.set_pdf_panel_text("",false);native=true;
+                                        // Keyboard context-menu request acts on the current selection rather than
+                                        // a coordinate at the boundary. Fall back to the scoped native mouse request
+                                        // if this WebView build does not expose keyboard-origin menu events.
+                                        unsafe{
+                                            let child=WindowFromPoint(end);
+                                            if GetForegroundWindow()==self.hwnd && GetAsyncKeyState(VK_LBUTTON.0 as i32)>=0 && child!=self.hwnd && !child.0.is_null() && GetAncestor(child,GA_ROOT)==self.hwnd {
+                                                let scan=MapVirtualKeyW(VK_APPS.0 as u32,MAPVK_VK_TO_VSC);
+                                                let l=1|((scan as isize)<<16)|(1<<24);
+                                                let _=PostMessageW(Some(child),WM_KEYDOWN,WPARAM(VK_APPS.0 as usize),LPARAM(l));
+                                                let _=PostMessageW(Some(child),WM_KEYUP,WPARAM(VK_APPS.0 as usize),LPARAM(l|(1isize<<30)|(1isize<<31)));
+                                                if let Some(p)=&self.pdf_panel{
+                                                    let (seq,watch,tx,hwnd)=(p.probe_seq,p.watch,self.tr_tx.clone(),self.hwnd.0 as isize);
+                                                    std::thread::spawn(move||{
+                                                        std::thread::sleep(Duration::from_millis(300));
+                                                        let _=tx.send((id,serde_json::json!({"pdfProbeFallback":true,"watch":watch,"seq":seq,"x":end.x,"y":end.y}).to_string()));
+                                                        let _=PostMessageW(Some(HWND(hwnd as _)),WM_TRANSLATE,WPARAM(0),LPARAM(0));
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if reply.contains(r#""pdfProgress":true"#) {
+                        if let Ok(v)=serde_json::from_str::<serde_json::Value>(&reply) {
+                            if v["pdfProgress"]==true {
+                                if let Some((pid,url,_,_,source,true))=&self.pdf_pending {
+                                    if *pid==id && self.tabs[self.active].id==id && self.tabs[self.active].url==*url
+                                        && self.pdf_panel.as_ref().is_some_and(|p|p.id==id && p.url==*url && p.last==*source && p.queued.is_none() && p.job.as_ref().is_some_and(|job|!job.load(std::sync::atomic::Ordering::Acquire))){
+                                        let done=v["done"].as_u64().unwrap_or(0);let total=v["total"].as_u64().unwrap_or(1);
+                                        let out=v["text"].as_str().unwrap_or("");
+                                        self.set_pdf_panel_progress(done,total,out); native=true;
                                     }
                                 }
                                 continue;
@@ -2449,17 +2544,21 @@ impl App {
                                         if i==self.active && pid==id {
                                             let result=v["text"].as_str().unwrap_or_else(||v["err"].as_str().unwrap_or("PDF 翻译失败"));
                                             if side {
-                                                if self.pdf_panel.as_ref().is_some_and(|p|p.id==pid && p.url==url && p.last==source) {
-                                                    self.set_pdf_panel_text(result,v["text"].is_string());
+                                                if self.pdf_panel.as_ref().is_some_and(|p|p.id==pid && p.url==url && p.last==source && p.queued.is_none() && p.job.as_ref().is_some_and(|job|!job.load(std::sync::atomic::Ordering::Acquire))) {
+                                                    if v["text"].is_string(){self.set_pdf_panel_text(result,true);}
+                                                    else{let partial=self.pdf_panel.as_ref().map(|p|p.result.clone()).unwrap_or_default();
+                                                        if partial.is_empty(){self.set_pdf_panel_text(result,false);}
+                                                        else{let note=format!("{partial}\n\n【部分翻译未完成：{result}】");self.set_pdf_panel_text(&note,true);}
+                                                    }
                                                 }
                                             }else if v["text"].is_string(){self.modals.push(Modal::PdfResult(label,result.into(),at));}
                                             else{self.modals.push(Modal::Msg(result.into()));}
                                         }
                                     }
                                 }
-                                if let Some(p)=&mut self.pdf_panel {
-                                    if let Some(t)=p.queued.take(){post(Ev::TrPdf(p.id,t,POINT::default()));}
-                                }
+                                let next=self.pdf_panel.as_mut().and_then(|p|p.queued.take().map(|t|(p.id,t)));
+                                if let Some((pid,t))=next {self.handle(Ev::TrPdf(pid,t,POINT::default()));}
+
                                 continue;
                             }
                         }
@@ -3342,10 +3441,29 @@ impl App {
 
     // ---- layout ----
 
+    fn pdf_mouse_probe(&self,end:POINT){
+        unsafe{
+            let child=WindowFromPoint(end);let mut cur=POINT::default();
+            if GetCursorPos(&mut cur).is_err() || (cur.x-end.x).abs()>40 || (cur.y-end.y).abs()>40{return;}
+            if GetForegroundWindow()==self.hwnd && GetAsyncKeyState(VK_LBUTTON.0 as i32)>=0 && child!=self.hwnd && !child.0.is_null() && GetAncestor(child,GA_ROOT)==self.hwnd {
+                let mut local=end;let _=ScreenToClient(child,&mut local);
+                let packed=LPARAM(((local.y as u16 as usize)<<16|local.x as u16 as usize) as isize);
+                let _=PostMessageW(Some(child),WM_RBUTTONDOWN,WPARAM(2),packed);
+                let _=PostMessageW(Some(child),WM_RBUTTONUP,WPARAM(0),packed);
+            }
+        }
+    }
     fn set_pdf_panel_text(&mut self,text:&str,valid:bool){
         if let Some(p)=&mut self.pdf_panel {
-            p.result=if valid{text.into()}else{String::new()};
+            p.result=if valid{text.into()}else{String::new()};p.progress=None;
             let _=unsafe{SetWindowTextW(p.edit,&HSTRING::from(text.replace('\n',"\r\n")))};
+        }
+    }
+    fn set_pdf_panel_progress(&mut self,done:u64,total:u64,translated:&str){
+        if let Some(p)=&mut self.pdf_panel {
+            p.result=translated.into();
+            p.progress=Some((done,total));
+            let _=unsafe{SetWindowTextW(p.edit,&HSTRING::from(translated.replace('\n',"\r\n")))};
         }
     }
     fn open_pdf_panel(&mut self){
@@ -3361,9 +3479,8 @@ impl App {
         static WATCH:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
         let watch=WATCH.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
         let stop=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        self.pdf_panel=Some(PdfPanel{id,url,edit,watch,stop:stop.clone(),last:String::new(),queued:None,result:String::new(),provider:crate::ai_translate::LOCAL_PROVIDER,job:None});
-        self.set_pdf_panel_text("划选左侧原文，松开鼠标即可翻译。\n\n拖动中间分隔线调节宽度。\n\n扫描件需有可选文本层。
-默认本地 Hy-MT3；点击引擎名称切换。在线服务只接收选中文本。",false);
+        self.pdf_panel=Some(PdfPanel{id,url,edit,watch,stop:stop.clone(),last:String::new(),queued:None,result:String::new(),provider:crate::ai_translate::LOCAL_PROVIDER,job:None,probe:None,last_probe:None,progress:None,probe_seq:0,keyboard_probe:false});
+        self.set_pdf_panel_text("",false);
         crate::pdf_watch::start(self.hwnd.0 as isize,id,watch,stop,self.tr_tx.clone());
     }
     fn close_pdf_panel(&mut self){
@@ -4159,4 +4276,20 @@ mod tests {
         assert!(Page::from_url("madify://ngawur") == Page::Home);
         assert_eq!(cr(0x112233).0, 0x332211);
     }
+}
+
+
+/// WebView2 context menu locations are device-independent on high-DPI
+/// monitors, while Win32 pointer / child HWND coordinates are physical.
+fn pdf_probe_matches(physical:POINT,location:POINT,dpi:u32)->bool{
+    let close=|x:i32,y:i32|(location.x-x).abs()<24&&(location.y-y).abs()<24;
+    let dpi=dpi.max(96) as i32;
+    close(physical.x,physical.y)||close(physical.x*96/dpi,physical.y*96/dpi)
+}
+#[cfg(test)]
+#[test]
+fn pdf_probe_hidpi_match(){
+    assert!(pdf_probe_matches(POINT{x:964,y:769},POINT{x:482,y:385},192));
+    assert!(pdf_probe_matches(POINT{x:482,y:385},POINT{x:482,y:385},96));
+    assert!(!pdf_probe_matches(POINT{x:964,y:769},POINT{x:200,y:100},192));
 }
