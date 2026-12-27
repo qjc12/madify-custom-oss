@@ -472,7 +472,13 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_ERASEBKGND => return LRESULT(1),
         WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => return edit_colors(hwnd, msg, wp, lp),
+        WM_DRAWITEM if wp.0 as i32==app::PDF_TOOLBAR_ID && lp.0!=0 => {
+            let d=&*(lp.0 as *const windows::Win32::UI::Controls::DRAWITEMSTRUCT);
+            APP.with(|a|{if let Ok(a)=a.try_borrow(){if let Some(a)=a.as_ref(){a.paint_pdf_toolbar_button(d);}}});
+            return LRESULT(1);
+        }
         WM_COMMAND if lp.0 != 0 => {
+            if (wp.0 & 0xffff) as i32==app::PDF_TOOLBAR_ID && (wp.0>>16)==0 {dispatch(Ev::PdfToolbarToggle);return LRESULT(0);}
             let code = (wp.0 >> 16) as u32;
             if code == EN_CHANGE {
                 edit_side(HWND(lp.0 as _));
@@ -496,6 +502,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             3 => Ev::DlTick,
             4 => Ev::Peek,
             5 => Ev::SideTick,
+            6 => Ev::PdfToolbarProbe,
             _ => Ev::Tick,
         }),
         WM_SETTINGCHANGE => dispatch(Ev::Theme),

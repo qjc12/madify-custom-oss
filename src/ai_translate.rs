@@ -6,6 +6,35 @@ const FILE: &str = "translation-ai.json";
 pub const LOCAL_PROVIDER: u8 = 4;
 pub const BAIDU_PDF_PROVIDER: u8 = 5;
 pub const PDF_LABELS: [&str; 6] = ["Google 翻译", "智谱 GLM-4.7-Flash", "腾讯混元 MT-7B", "自定义 AI 接口", "Hy-MT3 本地翻译", "百度翻译"];
+/// PDF preferences are local UI state, separate from webpage engine and credentials.
+const PDF_UI_FILE:&str="pdf-translation-ui.json";
+pub const PDF_DEFAULT_ORDER:[u8;6]=[0,5,1,2,3,4];
+#[derive(Clone,Debug,Serialize,Deserialize)]
+#[serde(default)]
+pub struct PdfPreferences {pub provider:u8,pub order:Vec<u8>,pub width:i32}
+impl Default for PdfPreferences {
+    fn default()->Self{Self{provider:0,order:PDF_DEFAULT_ORDER.to_vec(),width:420}}
+}
+impl PdfPreferences {
+    pub fn normalize(&mut self){
+        let mut seen=[false;6];
+        self.order.retain(|&p|{if p>=6||seen[p as usize]{false}else{seen[p as usize]=true;true}});
+        for p in PDF_DEFAULT_ORDER {if !seen[p as usize]{self.order.push(p);}}
+        if self.provider>=6{self.provider=0;}
+        self.width=self.width.clamp(240,1200);
+    }
+    pub fn load(dir:&Path)->Self{let mut p=crate::store::load::<Self>(dir,PDF_UI_FILE).unwrap_or_default();p.normalize();p}
+    pub fn save(&self,dir:&Path)->bool{crate::store::save(dir,PDF_UI_FILE,self)}
+    pub fn move_up(&mut self,p:u8)->bool{if let Some(i)=self.order.iter().position(|&x|x==p){if i>0{self.order.swap(i-1,i);return true;}}false}
+}
+#[cfg(test)]
+#[test]
+fn pdf_ui_preferences_normalize_and_reorder(){
+    let mut p=PdfPreferences{provider:99,order:vec![4,4,99,2],width:9999};p.normalize();
+    assert_eq!(p.provider,0);assert_eq!(p.order,vec![4,2,0,5,1,3]);assert_eq!(p.width,1200);
+    assert!(p.move_up(0));assert_eq!(p.order,vec![4,0,2,5,1,3]);assert!(!p.move_up(4));
+    assert_eq!(PdfPreferences::default().provider,0);
+}
 pub const LOCAL_ENDPOINT: &str = "http://127.0.0.1:8089/v1/chat/completions";
 pub const LABELS: [&str; 5] = ["Google 翻译", "智谱 GLM-4.7-Flash", "腾讯混元 MT-7B", "自定义 AI 接口", "Hy-MT3 本地翻译"];
 const GLM: &str = "https://open.bigmodel.cn/api/paas/v4/chat/completions";

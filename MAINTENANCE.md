@@ -45,3 +45,6 @@ Google 默认，无需 Key；AI 可选择智谱、腾讯混元、自定义 HTTPS
 
 ## r8 Web bilingual rendering
 Original text and translated text are checked against actual browser line geometry. A safe normal-flow sibling is used where needed; if no safe location exists, the corresponding translation is skipped instead of overlapping or appearing above the original. The r8 Chromium regression runs against synthetic HTML using a mocked translation response: `node tests/bilingual-layout.cjs`. No browsing profile, credentials or research data are included.
+
+## r9 PDF toolbar and engine order
+A native translation toggle occupies a measured free slot in the PDF viewer toolbar; the address-bar entry and context menu remain as fallbacks when the window is too narrow. Only accessible toolbar geometry is queried after layout changes, never the document contents. Per-profile PDF engine ordering, selected engine and sidebar width persist locally; Google is the normal default, online translation sends only an explicitly selected passage, local mode remains available and private windows use only the local provider.

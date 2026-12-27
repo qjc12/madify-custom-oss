@@ -2788,7 +2788,7 @@ impl App {
                     let pref=if self.private{crate::ai_translate::Preferences::default()}else{crate::ai_translate::Preferences::load(&self.dir)};
                     let row=|glyph,text:&str,on,ev|Item{look:Look::Row,glyph,text:text.into(),key:String::new(),on,ev};
                     let mut v=vec![row("","PDF 翻译引擎",false,None)];
-                    for idx in [4u8,0,5,1,2,3]{
+                    for &idx in &self.pdf_preference.order{
                         if self.private && idx!=4{continue;}
                         let ready=pref.ready(idx);let label=crate::ai_translate::PDF_LABELS[idx as usize];
                         let name=if ready{label.to_string()}else{format!("{label} · 未配置")};
@@ -2796,12 +2796,27 @@ impl App {
                     }
                     if !self.private {
                         v.push(sep());
+                        v.push(row("","已选引擎下次自动使用",false,None));
+                        v.push(row("\u{E8CB}","调整引擎顺序 ›",false,Some(Ev::PdfEngineOrder)));
+                        if !p.last.is_empty(){v.push(row("\u{E72C}","重新翻译当前选区",false,Some(Ev::PdfRetry)));}
                         v.push(row("","在线引擎仅发送选区，可能消耗额度",false,None));
                         v.push(row("\u{E192}","百度 APP ID",false,Some(Ev::TrConfig(TR_BAIDU_ID))));
                         v.push(row("\u{E192}","百度密钥",false,Some(Ev::TrConfig(TR_BAIDU_SECRET))));
                         v.push(row("\u{E713}","配置其他 API 引擎",false,Some(Ev::TrEngine)));
                     }
                     self.open_menu(v,340,57,Some(Hit::PdfEngine));
+                }
+                Modal::PdfEngineOrder => {
+                    if self.private||self.pdf_panel.is_none(){continue;}
+                    let row=|glyph,text:&str,on,ev|Item{look:Look::Row,glyph,text:text.into(),key:String::new(),on,ev};
+                    let mut v=vec![row("","点击任一引擎向上移动一位",false,None)];
+                    for (i,&idx) in self.pdf_preference.order.iter().enumerate(){
+                        let label=format!("{}. {}",i+1,crate::ai_translate::PDF_LABELS[idx as usize]);
+                        v.push(row(if i==0{""}else{"\u{E74A}"},&label,false,if i==0{None}else{Some(Ev::PdfMoveEngine(idx))}));
+                    }
+                    v.push(sep());v.push(row("","恢复默认顺序",false,Some(Ev::PdfResetOrder)));
+                    v.push(row("","返回选择引擎",false,Some(Ev::PdfEngineMenu)));
+                    self.open_menu(v,330,58,Some(Hit::PdfEngine));
                 }
                 Modal::TranslateEngine => {
                     let pref = crate::ai_translate::Preferences::load(&self.dir);

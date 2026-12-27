@@ -133,3 +133,72 @@ fn start_selection_signal(hwnd:isize,id:u64,watch:u64,stop:Arc<AtomicBool>,tx:Se
         }
     });
 }
+
+// Native PDF toolbar is a protected WebView2 surface. Find a real unoccupied
+// slot among its accessible controls; never inject into viewer or cover buttons.
+// Only query control types/rectangles, and only for an active PDF layout change.
+use windows::Win32::Foundation::RECT;
+fn toolbar_gap(bar:RECT,controls:&[RECT],dpi:i32)->Option<RECT>{
+    let scale=|v:i32|v*dpi.max(96)/96;
+    let width=scale(72);let height=scale(28).min(bar.bottom-bar.top-2);
+    if height<scale(18){return None;}
+    let pad=scale(6);let mut spans:Vec<_>=controls.iter().filter(|r|r.bottom>bar.top&&r.top<bar.bottom&&r.right>bar.left&&r.left<bar.right)
+        .map(|r|((r.left-pad).max(bar.left),(r.right+pad).min(bar.right))).collect();
+    spans.sort_unstable();let mut cursor=bar.left+pad;let mut best=None;let mut best_w=0;
+    for (l,r) in spans.into_iter().chain(std::iter::once((bar.right-pad,bar.right))){
+        let len=l-cursor;if len>=width && len>best_w{best=Some(cursor+(len-width)/2);best_w=len;}
+        cursor=cursor.max(r);
+    }
+    let x=best?;let y=bar.top+(bar.bottom-bar.top-height)/2;
+    Some(RECT{left:x,top:y,right:x+width,bottom:y+height})
+}
+#[cfg(test)]
+#[test]
+fn pdf_toolbar_gap_never_covers_native_controls(){
+    let bar=RECT{left:0,top:100,right:800,bottom:144};
+    let bounds=[RECT{left:0,top:100,right:270,bottom:144},RECT{left:420,top:100,right:800,bottom:144}];
+    let slot=toolbar_gap(bar,&bounds,96).unwrap();assert!(slot.left>270&&slot.right<420);
+    assert!(toolbar_gap(bar,&[bar],96).is_none());
+}
+unsafe fn toolbar_slot(ui:&IUIAutomation,hwnd:HWND,web:RECT,dpi:i32)->Option<RECT>{
+    let root=ui.ElementFromHandle(hwnd).ok()?;let walker=ui.ControlViewWalker().ok()?;
+    let mut q=std::collections::VecDeque::from([root]);let mut visited=0;
+    let to_client=|r:RECT|->RECT{let mut a=POINT{x:r.left,y:r.top};let mut b=POINT{x:r.right,y:r.bottom};let _=windows::Win32::Graphics::Gdi::ScreenToClient(hwnd,&mut a);let _=windows::Win32::Graphics::Gdi::ScreenToClient(hwnd,&mut b);RECT{left:a.x,top:a.y,right:b.x,bottom:b.y}};
+    while let Some(el)=q.pop_front(){
+        visited+=1;if visited>140{break;}
+        if el.CurrentControlType().ok()==Some(UIA_ToolBarControlTypeId){
+            let bar=to_client(el.CurrentBoundingRectangle().ok()?);
+            if bar.top>=web.top-4&&bar.top<=web.top+30*dpi/96&&bar.bottom<=web.top+80*dpi/96&&bar.left>=web.left-4&&bar.right<=web.right+4{
+                let all=el.FindAll(TreeScope_Descendants,&ui.CreateTrueCondition().ok()?).ok()?;
+                let mut controls=Vec::new();
+                for i in 0..all.Length().ok()?.clamp(0,100){
+                    let c=all.GetElement(i).ok()?;let ty=c.CurrentControlType().ok()?;
+                    if ty==UIA_GroupControlTypeId||ty==UIA_PaneControlTypeId||ty==UIA_ToolBarControlTypeId||c.CurrentIsOffscreen().ok()?.as_bool(){continue;}
+                    let r=to_client(c.CurrentBoundingRectangle().ok()?);if r.right>r.left&&r.bottom>r.top{controls.push(r);}
+                }
+                if controls.is_empty(){return None;}
+                return toolbar_gap(bar,&controls,dpi);
+            }
+        }
+        if let Ok(first)=walker.GetFirstChildElement(&el){
+            let mut child=Some(first);for _ in 0..32{
+                let Some(c)=child else{break};child=walker.GetNextSiblingElement(&c).ok();q.push_back(c);
+                if q.len()>140{break;}
+            }
+        }
+    }
+    None
+}
+pub fn start_toolbar_probe(hwnd:isize,id:u64,seq:u64,web:RECT,dpi:i32,tx:Sender<(u64,String)>){
+    std::thread::spawn(move||unsafe{
+        if CoInitializeEx(None,COINIT_MULTITHREADED).is_err(){return;}
+        struct Com;impl Drop for Com{fn drop(&mut self){unsafe{CoUninitialize()}}}let _com=Com;
+        let Ok(ui):Result<IUIAutomation,_>=CoCreateInstance(&CUIAutomation8,None,CLSCTX_INPROC_SERVER) else{return};
+        if let Ok(t)=ui.cast::<IUIAutomation2>(){let _=t.SetConnectionTimeout(800);let _=t.SetTransactionTimeout(1200);}
+        let hwnd=HWND(hwnd as _);let mut slot=None;
+        for _ in 0..3{slot=toolbar_slot(&ui,hwnd,web,dpi);if slot.is_some(){break;}std::thread::sleep(Duration::from_millis(300));}
+        let bounds=slot.map(|r|[r.left,r.top,r.right,r.bottom]);
+        let msg=serde_json::json!({"pdfToolbarProbe":true,"seq":seq,"bounds":bounds}).to_string();
+        let _=tx.send((id,msg));let _=PostMessageW(Some(hwnd),crate::app::WM_TRANSLATE,WPARAM(0),LPARAM(0));
+    });
+}

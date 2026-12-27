@@ -137,6 +137,12 @@ pub enum Ev {
     PdfPanelCopy,
     PdfEngine(u8),
     PdfEngineMenu,
+    PdfEngineOrder,
+    PdfMoveEngine(u8),
+    PdfResetOrder,
+    PdfRetry,
+    PdfToolbarProbe,
+    PdfToolbarToggle,
     PdfCopy(String),
     /// An input method is about to take back typed letters.
     UrlRetype,
@@ -355,6 +361,7 @@ pub enum Modal {
     TranslateMenu,
     TranslateEngine,
     PdfEngineMenu,
+    PdfEngineOrder,
     PdfResult(String, String, POINT),
     MediaMenu,
     /// Right-click menu of one extension icon on the toolbar.
@@ -383,6 +390,7 @@ pub enum Modal {
 
 /// Control number of the bookmark search box.
 pub const SEEK_ID: i32 = 2;
+pub const PDF_TOOLBAR_ID:i32=3;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Hit {
@@ -701,6 +709,13 @@ pub struct App {
     pdf_pending: Option<(u64, String, String, POINT, String, bool)>,
     pdf_panel: Option<PdfPanel>,
     pdf_panel_width: i32,
+    pdf_preference: crate::ai_translate::PdfPreferences,
+    pdf_toolbar_button:HWND,
+    pdf_toolbar_key:Option<(u64,RECT)>,
+    pdf_toolbar_slot:Option<RECT>,
+    pdf_toolbar_placed:Option<RECT>,
+    pdf_toolbar_seq:u64,
+    pdf_toolbar_open:bool,
     media_tx: std::sync::mpsc::Sender<MediaReply>,
     media_rx: std::sync::mpsc::Receiver<MediaReply>,
 }
@@ -787,6 +802,8 @@ impl App {
         let (ext_tx, ext_rx) = std::sync::mpsc::channel();
         let (tr_tx, tr_rx) = std::sync::mpsc::channel();
         let (media_tx, media_rx) = std::sync::mpsc::channel();
+        let pdf_preference=if private{crate::ai_translate::PdfPreferences::default()}else{crate::ai_translate::PdfPreferences::load(&dir)};
+        let pdf_width=pdf_preference.width;
         let mut app = Self {
             hwnd, edit, popup, private, set, marks,
             mark_dir: String::new(),
@@ -902,7 +919,9 @@ impl App {
             pdf_busy: false,
             pdf_pending: None,
             pdf_panel: None,
-            pdf_panel_width: 420,
+            pdf_panel_width:pdf_width,
+            pdf_preference,pdf_toolbar_button:unsafe{CreateWindowExW(WINDOW_EX_STYLE(0),w!("BUTTON"),w!("翻译"),WS_CHILD|WS_TABSTOP|WINDOW_STYLE(BS_OWNERDRAW as u32),0,0,1,1,Some(hwnd),Some(HMENU(PDF_TOOLBAR_ID as _)),Some(HINSTANCE(GetWindowLongPtrW(hwnd,GWLP_HINSTANCE) as _)),None).unwrap_or_default()},
+            pdf_toolbar_key:None,pdf_toolbar_slot:None,pdf_toolbar_placed:None,pdf_toolbar_seq:0,pdf_toolbar_open:false,
             media_tx,
             media_rx,
         };
@@ -1958,6 +1977,12 @@ impl App {
                 if let Some(p)=&self.pdf_panel{if !p.result.is_empty(){let _=crate::set_clip(self.hwnd,&p.result);}}
             }
             Ev::PdfEngineMenu => {if self.pdf_panel.is_some(){self.modals.push(Modal::PdfEngineMenu);}}
+            Ev::PdfEngineOrder => {if self.pdf_panel.is_some()&&!self.private{self.pop_closed=None;self.modals.push(Modal::PdfEngineOrder);}}
+            Ev::PdfMoveEngine(idx) => {if !self.private{if self.pdf_preference.move_up(idx){self.pdf_preference.save(&self.dir);}self.pop_closed=None;self.modals.push(Modal::PdfEngineOrder);}}
+            Ev::PdfResetOrder => {if !self.private{self.pdf_preference.order=crate::ai_translate::PDF_DEFAULT_ORDER.to_vec();self.pdf_preference.save(&self.dir);self.pop_closed=None;self.modals.push(Modal::PdfEngineOrder);}}
+            Ev::PdfRetry => {if let Some(p)=&self.pdf_panel{if !p.last.is_empty(){post(Ev::TrPdf(p.id,p.last.clone(),POINT::default()));}}}
+            Ev::PdfToolbarToggle => {let t=&self.tabs[self.active];if t.page==Page::Web&&crate::translate::is_pdf_url(&t.url){let id=t.id;self.handle(Ev::TogglePdfPanel(id));}}
+            Ev::PdfToolbarProbe => {unsafe{let _=KillTimer(Some(self.hwnd),6);}if let Some((id,web))=self.pdf_toolbar_key{crate::pdf_watch::start_toolbar_probe(self.hwnd.0 as isize,id,self.pdf_toolbar_seq,web,self.dpi,self.tr_tx.clone());}paint=false;}
             Ev::PdfEngine(provider) => {
                 if provider as usize >= crate::ai_translate::PDF_LABELS.len() || (self.private && provider!=crate::ai_translate::LOCAL_PROVIDER){return;}
                 let pref=if self.private{crate::ai_translate::Preferences::default()}else{crate::ai_translate::Preferences::load(&self.dir)};
@@ -1965,6 +1990,7 @@ impl App {
                     self.modals.push(Modal::Msg("请先在引擎菜单中配置该服务的账号或 API Key".into()));return;
                 }
                 if let Some(p)=&mut self.pdf_panel {
+                    if !self.private && self.pdf_preference.provider!=provider{self.pdf_preference.provider=provider;self.pdf_preference.save(&self.dir);}
                     if p.provider==provider{return;}
                     if let Some(job)=p.job.take(){job.store(true,std::sync::atomic::Ordering::Release);}
                     if self.pdf_pending.as_ref().is_some_and(|(id,_,_,_,_,side)|*id==p.id && *side){
@@ -2001,7 +2027,7 @@ impl App {
                     return;
                 }
                 let mut pref=if self.private {crate::ai_translate::Preferences::default()} else {crate::ai_translate::Preferences::load(&self.dir)};
-                // Remote providers are selected only by a native sidebar action; default is local.
+                // The sidebar remembers the selected provider, with no silent fallback.
                 if let Some(p)=self.pdf_panel.as_ref().filter(|p|p.id==id){pref.provider=p.provider;}
                 let label=crate::ai_translate::PDF_LABELS[pref.provider as usize].to_string();
                 let cfg=if pref.provider==0 {None}else{match pref.config(pref.provider){
@@ -2455,6 +2481,14 @@ impl App {
             Ev::TrMsg => {
                 let mut native=false;
                 while let Ok((id, reply)) = self.tr_rx.try_recv() {
+                    if reply.contains(r#""pdfToolbarProbe":true"#){
+                        if let Ok(v)=serde_json::from_str::<serde_json::Value>(&reply){
+                            if self.pdf_toolbar_key.is_some_and(|(tab,_)|tab==id)&&v["seq"].as_u64()==Some(self.pdf_toolbar_seq){
+                                self.pdf_toolbar_slot=v["bounds"].as_array().filter(|a|a.len()==4).and_then(|a|Some(RECT{left:a[0].as_i64()? as i32,top:a[1].as_i64()? as i32,right:a[2].as_i64()? as i32,bottom:a[3].as_i64()? as i32}));
+                                native=true;
+                            }
+                        }continue;
+                    }
                     if reply.contains(r#""pdfProbeFallback":true"#) {
                         if let Ok(v)=serde_json::from_str::<serde_json::Value>(&reply){
                             if self.pdf_panel.as_ref().is_some_and(|p|p.id==id && p.watch==v["watch"].as_u64().unwrap_or(0) && p.probe_seq==v["seq"].as_u64().unwrap_or(0) && p.keyboard_probe && p.probe.is_some()) && self.tabs[self.active].id==id{
@@ -3453,6 +3487,21 @@ impl App {
             }
         }
     }
+    pub fn paint_pdf_toolbar_button(&self,d:&windows::Win32::UI::Controls::DRAWITEMSTRUCT){
+        use windows::Win32::UI::Controls::{ODS_SELECTED,ODS_FOCUS,ODS_HOTLIGHT};
+        let r=d.rcItem;let w=r.right-r.left;let h=r.bottom-r.top;if w<1||h<1{return;}
+        let buf=Surface::new(d.hDC,w,h);let c=Canvas::new(&buf);
+        let dark=self.dark;let base=if dark{0x323232}else{0xf3f3f3};
+        let active=self.pdf_panel.is_some();let hot=d.itemState.0&(ODS_SELECTED.0|ODS_HOTLIGHT.0|ODS_FOCUS.0)!=0;
+        c.fill(&rect(0,0,w,h),base);
+        let ink=if active{if dark{0xa7c8ff}else{0x245ba6}}else if dark{0xe6e6e6}else{0x303030};
+        if active||hot{let fill=if active{if dark{0x414f67}else{0xdce7f7}}else if dark{0x454545}else{0xe5e5e5};
+            c.round(&rect(self.s(2),self.s(2),w-self.s(4),h-self.s(4)),self.s(5),0xff000000|fill);}
+        let x=(w-self.s(51)).max(0)/2;
+        c.text("\u{E8A9}",&rect(x,0,self.s(22),h),&self.fonts.icon,ink,CENTER);
+        c.text("翻译",&rect(x+self.s(23),0,w-x-self.s(23),h),&self.fonts.small,ink,LEFT);
+        buf.copy_to(d.hDC,r.left,r.top);
+    }
     fn set_pdf_panel_text(&mut self,text:&str,valid:bool){
         if let Some(p)=&mut self.pdf_panel {
             p.result=if valid{text.into()}else{String::new()};p.progress=None;
@@ -3479,7 +3528,7 @@ impl App {
         static WATCH:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
         let watch=WATCH.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
         let stop=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        self.pdf_panel=Some(PdfPanel{id,url,edit,watch,stop:stop.clone(),last:String::new(),queued:None,result:String::new(),provider:crate::ai_translate::LOCAL_PROVIDER,job:None,probe:None,last_probe:None,progress:None,probe_seq:0,keyboard_probe:false});
+        self.pdf_panel=Some(PdfPanel{id,url,edit,watch,stop:stop.clone(),last:String::new(),queued:None,result:String::new(),provider:if self.private{crate::ai_translate::LOCAL_PROVIDER}else{self.pdf_preference.provider},job:None,probe:None,last_probe:None,progress:None,probe_seq:0,keyboard_probe:false});
         self.set_pdf_panel_text("",false);
         crate::pdf_watch::start(self.hwnd.0 as isize,id,watch,stop,self.tr_tx.clone());
     }
@@ -3540,6 +3589,24 @@ impl App {
                 if IsWindowVisible(p.edit).as_bool()!=want{let _=ShowWindow(p.edit,if want{SW_SHOWNA}else{SW_HIDE});}
             }
         }
+        // Only probe after PDF navigation/layout settles. No polling or PDF DOM
+        // injection; a real toolbar gap or existing address button fallback.
+        let want_pdf=!min&&!intro&&!self.page_full&&!self.tabs[self.active].loading&&self.tabs[self.active].err.is_none()&&self.tabs[self.active].page==Page::Web&&crate::translate::is_pdf_url(&self.tabs[self.active].url);
+        let key=if want_pdf{Some((self.tabs[self.active].id,web))}else{None};
+        if key!=self.pdf_toolbar_key {
+            self.pdf_toolbar_key=key;self.pdf_toolbar_slot=None;self.pdf_toolbar_placed=None;self.pdf_toolbar_seq=self.pdf_toolbar_seq.wrapping_add(1);
+            unsafe{let _=KillTimer(Some(self.hwnd),6);if key.is_some(){SetTimer(Some(self.hwnd),6,300,None);}}
+        }
+        if !self.pdf_toolbar_button.0.is_null(){unsafe{
+            if let Some(slot)=self.pdf_toolbar_slot.filter(|s|key.is_some()&&s.left>=web.left&&s.right<=web.right&&s.top>=web.top&&s.bottom<=web.top+self.s(80)){
+                let open=self.pdf_panel.is_some();if open!=self.pdf_toolbar_open{let _=SetWindowTextW(self.pdf_toolbar_button,&HSTRING::from(if open{"关闭翻译"}else{"翻译"}));self.pdf_toolbar_open=open;let _=InvalidateRect(Some(self.pdf_toolbar_button),None,false);}
+                if self.pdf_toolbar_placed!=Some(slot)||!IsWindowVisible(self.pdf_toolbar_button).as_bool(){
+                    let _=SendMessageW(self.pdf_toolbar_button,WM_SETFONT,Some(WPARAM(self.fonts.small.0.0 as usize)),Some(LPARAM(0)));
+                    let _=SetWindowPos(self.pdf_toolbar_button,Some(HWND_TOP),slot.left,slot.top,slot.right-slot.left,slot.bottom-slot.top,SWP_NOACTIVATE|SWP_SHOWWINDOW);
+                    self.pdf_toolbar_placed=Some(slot);
+                }
+            }else{self.pdf_toolbar_placed=None;if IsWindowVisible(self.pdf_toolbar_button).as_bool(){let _=ShowWindow(self.pdf_toolbar_button,SW_HIDE);}}
+        }}
         let o = self.omni_rect(r.right);
         let h = self.s(19);
         let reserve = self.s(34) + self.omni_icons();
@@ -3904,6 +3971,7 @@ impl App {
             return;
         }
         let p = self.pressed.take();
+        if p==Some(Hit::PdfSplit)&&!self.private&&self.pdf_preference.width!=self.pdf_panel_width{self.pdf_preference.width=self.pdf_panel_width;self.pdf_preference.save(&self.dir);}
         let h = self.find(x, y);
         if p != h {
             return;
